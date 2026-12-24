@@ -1,0 +1,12 @@
+{
+  "revisions": {
+    "rve": "6209b724798e48ff395f8df1a6fa2d26082372b5",
+    "life": "02c7a84241da7010b5f59c420b0110aafd1d6f0d"
+  },
+  "blobs": {
+    "rve/upstream/templates/quote-card.tsx": "d4a9e738fd3af9e733bf9df76014ac043ffd57db",
+    "rve/upstream/templates/logo-fade-reveal.tsx": "b30e05c726772d67cf0b4193785fa8120be7bcce",
+    "life/upstream/src/scenes/TextAnimations/TextCounter.tsx": "a5edfb620183d28a30e5ff42409b261edc64800b",
+    "life/upstream/src/scenes/DataAnimations/DataStatsCards.tsx": "a992cfccdf5d6d89f29e56c45889e50aefb67956"
+  }
+}

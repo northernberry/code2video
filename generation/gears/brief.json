@@ -1,0 +1,11 @@
+{
+  "task_id":"gears-first-draft",
+  "brief":"制作一支 8 秒无声动效，给初学者演示一对外啮合齿轮。左边的 16 齿轮顺时针转 45°，右边的 10 齿轮反向转 72°。两轮始终在画面内。",
+  "delivery":{"width":960,"height":540,"fps":24,"duration_s":[8,8],"frame_count":192,"audio_required":false,"video_format":"MP4"},
+  "requirements":[
+    {"id":"driver-on","rule":{"type":"visible_interval","id":"driver","start":0,"end":192,"tolerance":0}},
+    {"id":"follower-on","rule":{"type":"visible_interval","id":"follower","start":0,"end":192,"tolerance":0}},
+    {"id":"driver-in","rule":{"type":"safe_area","id":"driver","margin":0}},
+    {"id":"follower-in","rule":{"type":"safe_area","id":"follower","margin":0}}
+  ]
+}

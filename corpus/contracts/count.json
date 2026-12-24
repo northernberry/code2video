@@ -1,0 +1,36 @@
+{
+  "version": "0.1-frame",
+  "master_clock": {
+    "fps": 30,
+    "frames": 58
+  },
+  "stage": {
+    "width": 640,
+    "height": 360
+  },
+  "objects": [
+    "number"
+  ],
+  "constraints": [
+    {
+      "type": "visible_windows",
+      "id": "number",
+      "intervals": [
+        [
+          1,
+          24
+        ],
+        [
+          25,
+          48
+        ],
+        [
+          49,
+          58
+        ]
+      ],
+      "tolerance": 0
+    }
+  ],
+  "declared_overlaps": []
+}

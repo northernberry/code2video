@@ -1,0 +1,213 @@
+{
+  "briefHash": "11106be0e8fb8da52e9101e25a7a23aacee897392277a66a85395649566c38c2",
+  "analysis": {
+    "known": [
+      {
+        "id": "lesson",
+        "quote": "制作一支 8 秒无声动效，给初学者演示一对外啮合齿轮。"
+      },
+      {
+        "id": "ratio",
+        "quote": "左边的 16 齿轮顺时针转 45°，右边的 10 齿轮反向转 72°。"
+      },
+      {
+        "id": "both",
+        "quote": "两轮始终在画面内。"
+      }
+    ],
+    "assets": [],
+    "missing": [],
+    "choices": [
+      {
+        "id": "guess",
+        "question": "什么时候揭示数字？",
+        "decision": "起初只显示齿数，转动后再给角度。",
+        "why": "让预测有机会形成，避免数字先替观众做了判断。"
+      },
+      {
+        "id": "trace",
+        "question": "怎样看出轮子真在转？",
+        "decision": "给各轮加一个唯一的彩色径向标记，定格时保留扫过的弧。",
+        "why": "单看重复的齿形，整齿转动前后可能看起来一样。"
+      }
+    ]
+  },
+  "viewer": {
+    "audience": "初学齿轮传动的人",
+    "assumption": "可能以为接触的两个轮子转角相同。",
+    "intent": "由同样走过两齿，发现小轮转角更大、方向相反。"
+  },
+  "style": {
+    "principle": "一张会动的机械制图讲义。",
+    "avoid": "不用镜头移动或装饰性粒子干扰转角比较。",
+    "accent": "#C64425",
+    "techniques": [
+      {
+        "id": "fixed",
+        "method": "固定机位与原位标尺",
+        "effect": "不移动比较基准。"
+      },
+      {
+        "id": "ink",
+        "method": "橙红标主动轮，青绿标从动轮，轨迹跟随记号累积",
+        "effect": "使眼睛追随单一记号而非重复齿形。"
+      }
+    ]
+  },
+  "concept": "让两条从十二点出发的笔迹回答：同样走过两齿，谁转得更多？",
+  "beats": [
+    {
+      "id": "predict",
+      "start": 0,
+      "end": 48,
+      "before": "知道两轮接触。",
+      "focus": "两个朝上的起点",
+      "cue": "两枚不同颜色的记号和两种齿数。",
+      "after": "猜测两轮是否会转过相同角度。",
+      "action": "定格并提问。",
+      "copy": "两个齿轮，转角一样吗？",
+      "known": [
+        "lesson",
+        "both"
+      ],
+      "choices": [
+        "guess",
+        "trace"
+      ],
+      "techniques": [
+        "fixed",
+        "ink"
+      ],
+      "rules": [
+        "driver-on",
+        "follower-on",
+        "driver-in",
+        "follower-in"
+      ],
+      "channels": [
+        "drive",
+        "follow"
+      ]
+    },
+    {
+      "id": "move",
+      "start": 48,
+      "end": 144,
+      "before": "预计两个记号一起移动。",
+      "focus": "两条反向扫过的弧",
+      "cue": "同一时刻小轮上的线偏离竖直方向更多。",
+      "after": "识别方向相反。",
+      "action": "主动轮分两次转动，暂停半拍，数字随动。",
+      "copy": "跟着两个记号，看它们往哪边走。",
+      "known": [
+        "ratio",
+        "both"
+      ],
+      "choices": [
+        "trace"
+      ],
+      "techniques": [
+        "fixed",
+        "ink"
+      ],
+      "rules": [
+        "driver-on",
+        "follower-on",
+        "driver-in",
+        "follower-in"
+      ],
+      "channels": [
+        "drive",
+        "follow"
+      ]
+    },
+    {
+      "id": "reveal",
+      "start": 144,
+      "end": 192,
+      "before": "已看见旋向相反。",
+      "focus": "两个终点与角度",
+      "cue": "对照 45° 与 72° 及相同的齿数变化。",
+      "after": "知道小轮走过相同齿数时转角更大。",
+      "action": "保留原点与扫过的轨迹，静置读数。",
+      "copy": "同样走过两齿，小轮转得更多。",
+      "known": [
+        "lesson",
+        "ratio",
+        "both"
+      ],
+      "choices": [
+        "guess",
+        "trace"
+      ],
+      "techniques": [
+        "fixed",
+        "ink"
+      ],
+      "rules": [
+        "driver-on",
+        "follower-on",
+        "driver-in",
+        "follower-in"
+      ],
+      "channels": [
+        "drive",
+        "follow"
+      ]
+    }
+  ],
+  "motion": {
+    "tracks": [
+      {
+        "id": "drive",
+        "keys": [
+          [
+            0,
+            0
+          ],
+          [
+            48,
+            0
+          ],
+          [
+            54,
+            1
+          ],
+          [
+            70,
+            21.5
+          ],
+          [
+            76,
+            22.5
+          ],
+          [
+            96,
+            22.5
+          ],
+          [
+            102,
+            23.5
+          ],
+          [
+            126,
+            44
+          ],
+          [
+            132,
+            45
+          ]
+        ]
+      }
+    ],
+    "links": [
+      {
+        "id": "follow",
+        "source": "drive",
+        "gain": -1.6,
+        "at": 48,
+        "value": 0
+      }
+    ]
+  }
+}

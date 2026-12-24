@@ -1,0 +1,1 @@
+{"version":1,"entry":"entry.tsx","composition":"Ring","bindings":{"track":{"selector":"svg circle:first-of-type"},"arc":{"selector":"svg circle:nth-of-type(2)"},"label":{"selector":"div","text":"COMPLETION RATE"}}}

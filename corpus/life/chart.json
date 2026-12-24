@@ -1,0 +1,1 @@
+{"version":1,"entry":"entry.tsx","composition":"BarChart","bindings":{"weekday":{"selector":"span","text":"Weekday"},"weekend":{"selector":"span","text":"Weekend"},"dot":{"selector":"div[style*='gap: 30px'] > div:first-child > div:first-child"}}}

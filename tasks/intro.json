@@ -1,0 +1,6 @@
+{
+  "task_id": "intro-tone-card",
+  "brief": "Two-second 2D title card. A tone begins at 0.50 s; show the caption First light with the tone for one second. Keep the caption clear of the brand and inside the 12 px safe area.",
+  "contract_sha256": "7209b22451f367c6a669a8ca6fa8b9788fede51a3116c91558e926dfaf5a2632",
+  "delivery": {"width":640,"height":360,"fps":30,"duration_s":[2,2],"frame_count":60,"audio_required":true,"video_format":"MP4"}
+}

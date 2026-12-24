@@ -1,0 +1,42 @@
+{
+  "version": "0.1-frame",
+  "master_clock": {
+    "fps": 30,
+    "frames": 50
+  },
+  "stage": {
+    "width": 960,
+    "height": 540
+  },
+  "objects": [
+    "react",
+    "marker"
+  ],
+  "constraints": [
+    {
+      "type": "visible_interval",
+      "id": "react",
+      "start": 1,
+      "end": 50,
+      "tolerance": 0
+    },
+    {
+      "type": "visible_interval",
+      "id": "marker",
+      "start": 0,
+      "end": 50,
+      "tolerance": 0
+    },
+    {
+      "type": "safe_area",
+      "id": "react",
+      "margin": 8
+    },
+    {
+      "type": "safe_area",
+      "id": "marker",
+      "margin": 4
+    }
+  ],
+  "declared_overlaps": []
+}

@@ -1,0 +1,3 @@
+import {resolve} from 'node:path';import {prepareE0,scoreE0} from '../src/e0.mjs';import {qualifyBlind} from '../src/blind-gate.mjs';import {readJSON} from '../src/contracts.mjs';
+const [op,a,b]=process.argv.slice(2);if(!a||!b)throw Error('Usage: e0 prepare QUALIFIED_BANK OUT | qualify SEALED_PACK OUT | score PRIVATE_LABELS RETURNED_ROWS');
+if(op==='prepare')console.log(await prepareE0(resolve(a),resolve(b)));else if(op==='qualify')console.log(qualifyBlind(resolve(a),resolve(b)));else if(op==='score'){const r=scoreE0(readJSON(a),readJSON(b));console.log(JSON.stringify(r,null,2));process.exitCode=r.complete?0:2;}else throw Error('Unknown action');

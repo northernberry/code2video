@@ -1,0 +1,32 @@
+{
+  "version": "0.1-frame",
+  "master_clock": {
+    "fps": 25,
+    "frames": 55
+  },
+  "stage": {
+    "width": 800,
+    "height": 600
+  },
+  "objects": [
+    "knob",
+    "dark"
+  ],
+  "constraints": [
+    {
+      "type": "visible_interval",
+      "id": "knob",
+      "start": 10,
+      "end": 55,
+      "tolerance": 0
+    },
+    {
+      "type": "visible_interval",
+      "id": "dark",
+      "start": 21,
+      "end": 55,
+      "tolerance": 0
+    }
+  ],
+  "declared_overlaps": []
+}

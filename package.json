@@ -1,0 +1,32 @@
+{
+  "name": "code2video",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=2 tests/*.test.mjs",
+    "smoke": "node scripts/smoke.mjs",
+    "test:rig": "node --test generation/rig/rig.test.mjs",
+    "test:verify": "node --test generation/rig/verify/verify.test.mjs",
+    "test:generation": "node --test generation/draft.test.mjs generation/gears/open.test.mjs scripts/relation-probe/binding/binding.test.mjs generation/rig/rig.test.mjs",
+    "test:all": "npm test && npm run test:generation && npm run test:verify"
+  },
+  "dependencies": {
+    "@babel/parser": "7.24.1",
+    "@remotion/bundler": "4.0.550",
+    "@remotion/player": "4.0.550",
+    "@remotion/renderer": "4.0.550",
+    "ajv": "8.17.1",
+    "esbuild": "0.28.2",
+    "playwright-core": "1.62.0",
+    "react": "19.2.9",
+    "react-dom": "19.2.9",
+    "remotion": "4.0.550",
+    "tesseract.js": "7.0.0",
+    "@tesseract.js-data/eng": "1.0.0"
+  },
+  "description": "Three-layer decoupled 2D programmatic animation generation (L1 Director Storyboard -> L2 Relation Solver -> L3 World-Anchor Vector Rendering) and whitebox/blind closed-loop verification (V1/V2/V3)."
+}

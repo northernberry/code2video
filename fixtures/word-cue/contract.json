@@ -1,0 +1,5 @@
+{
+  "version":"0.1-frame", "master_clock":{"fps":30,"frames":72},"stage":{"width":640,"height":360},"objects":["word"],
+  "constraints":[{"type":"visible_interval","id":"word","start":18,"end":72,"tolerance":12},{"type":"safe_area","id":"word","margin":12}],
+  "declared_overlaps":[]
+}

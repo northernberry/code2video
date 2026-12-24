@@ -1,0 +1,12 @@
+{
+  "version": "0.1-frame",
+  "master_clock": {"fps": 30, "frames": 60}, "stage": {"width": 640, "height": 360},
+  "objects": ["caption", "brand"],
+  "constraints": [
+    {"type": "visible_interval", "id": "caption", "start": 15, "end": 45, "tolerance": 0},
+    {"type": "visible_interval", "id": "brand", "start": 0, "end": 60, "tolerance": 0},
+    {"type": "safe_area", "id": "caption", "margin": 12},
+    {"type": "no_overlap", "a": "caption", "b": "brand", "max_ratio": 0.05}
+  ],
+  "declared_overlaps": []
+}

@@ -1,0 +1,1 @@
+{"version":1,"entry":"entry.tsx","composition":"Settings","bindings":{"knob":{"selector":"div[style*='width: 30px']"},"dark":{"selector":"span","text":"Dark Mode"}}}

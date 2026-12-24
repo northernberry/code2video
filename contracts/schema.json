@@ -1,0 +1,23 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object", "additionalProperties": false,
+  "required": ["version", "master_clock", "stage", "objects", "constraints"],
+  "properties": {
+    "version": {"const": "0.1-frame"},
+    "master_clock": {"type": "object", "additionalProperties": false, "required": ["fps", "frames"], "properties": {"fps": {"type": "integer", "minimum": 1, "maximum": 240}, "frames": {"type": "integer", "minimum": 1, "maximum": 14400}}},
+    "stage": {"type": "object", "additionalProperties": false, "required": ["width", "height"], "properties": {"width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1}}},
+    "objects": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/definitions/id"}},
+    "constraints": {"type": "array", "minItems": 1, "items": {"oneOf": [
+      {"type":"object","additionalProperties":false,"required":["type","before","after","gap_frames"],"properties":{"type":{"const":"shot_boundary"},"before":{"$ref":"#/definitions/id"},"after":{"$ref":"#/definitions/id"},"gap_frames":{"type":"integer"}}},
+      {"type":"object","additionalProperties":false,"required":["type","source","sha256","src_in","src_out","master_in","master_out"],"properties":{"type":{"const":"audio_clip"},"source":{"type":"string","minLength":1},"sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"src_in":{"$ref":"#/definitions/frame"},"src_out":{"$ref":"#/definitions/frame"},"master_in":{"$ref":"#/definitions/frame"},"master_out":{"$ref":"#/definitions/frame"}}},
+      {"type":"object","additionalProperties":false,"required":["type","id","start","end","area"],"properties":{"type":{"const":"framing_2d"},"id":{"$ref":"#/definitions/id"},"start":{"$ref":"#/definitions/frame"},"end":{"$ref":"#/definitions/frame"},"area":{"$ref":"#/definitions/ratioRange"},"headroom":{"$ref":"#/definitions/ratioRange"}}},
+      {"type":"object","additionalProperties":false,"required":["type","before","after","min_gap","max_gap"],"properties":{"type":{"const":"event_order"},"before":{"$ref":"#/definitions/id"},"after":{"$ref":"#/definitions/id"},"min_gap":{"$ref":"#/definitions/frame"},"max_gap":{"$ref":"#/definitions/frame"}}},
+      {"type":"object", "additionalProperties":false, "required":["type","id","intervals","tolerance"],"properties":{"type":{"const":"visible_windows"},"id":{"$ref":"#/definitions/id"},"intervals":{"type":"array","minItems":1,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"$ref":"#/definitions/frame"}}},"tolerance":{"$ref":"#/definitions/frame"}}},
+      {"type": "object", "additionalProperties": false, "required": ["type", "id", "start", "end", "tolerance"], "properties": {"type": {"const": "visible_interval"}, "id": {"$ref": "#/definitions/id"}, "start": {"$ref": "#/definitions/frame"}, "end": {"$ref": "#/definitions/frame"}, "tolerance": {"$ref": "#/definitions/frame"}}},
+      {"type": "object", "additionalProperties": false, "required": ["type", "id", "margin"], "properties": {"type": {"const": "safe_area"}, "id": {"$ref": "#/definitions/id"}, "margin": {"type": "number", "minimum": 0}}},
+      {"type": "object", "additionalProperties": false, "required": ["type", "a", "b", "max_ratio"], "properties": {"type": {"const": "no_overlap"}, "a": {"$ref": "#/definitions/id"}, "b": {"$ref": "#/definitions/id"}, "max_ratio": {"type": "number", "minimum": 0, "maximum": 1}}}
+    ]}},
+    "declared_overlaps": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["a", "b", "start", "end", "reason"], "properties": {"a": {"$ref": "#/definitions/id"}, "b": {"$ref": "#/definitions/id"}, "start": {"$ref": "#/definitions/frame"}, "end": {"$ref": "#/definitions/frame"}, "reason": {"type": "string", "pattern": "\\S"}}}}
+  },
+  "definitions": {"id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"}, "frame": {"type": "integer", "minimum": 0},"ratioRange":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","minimum":0,"maximum":1}}}
+}

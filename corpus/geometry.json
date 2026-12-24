@@ -1,0 +1,10 @@
+{
+  "meaning":"Analytical labels declared before cross-scene capture, from authored fixed pixel sizes / positioning and known host viewport; null skips a font/dynamic dimension. 0.5 CSS px absolute error allowed. End-exclusive time labels are in contracts; no probe output imported.",
+  "tolerance_px":0.5,
+  "lower":[{"id":"accent","frame":7,"box":[-260,null,200,3]}],
+  "skills":[{"id":"marker","frame":35,"box":[10,10,8,8]}],
+  "count":[{"id":"number","frame":23,"center":[320,180]}],
+  "chart":[{"id":"dot","frame":65,"box":[60,null,12,12]}],
+  "ring":[{"id":"track","frame":36,"box":[280,180,240,240]}],
+  "toggle":[{"id":"knob","frame":40,"box":[369,null,30,30]}]
+}

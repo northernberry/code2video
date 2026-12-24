@@ -1,0 +1,6 @@
+{
+  "task_id":"author-admission-card","brief":"Make a one-second 2D title card reading READY. Show the title at frame 5 and keep it within the safe area.",
+  "delivery":{"width":480,"height":270,"fps":24,"duration_s":[1,1],"frame_count":24,"audio_required":false,"video_format":"MP4"},
+  "requirements":[{"id":"TITLE-WINDOW","rule":{"type":"visible_interval","id":"title","start":5,"end":24,"tolerance":0}},{"id":"TITLE-SAFE","rule":{"type":"safe_area","id":"title","margin":12}}],
+  "screenChecks":[{"id":"heading","text":"READY","frame":17,"roi":[70,100,340,65],"minConfidence":65}]
+}

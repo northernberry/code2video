@@ -1,0 +1,1 @@
+{"version":1,"entry":"entry.tsx","composition":"LowerThird","bindings":{"name":{"selector":"div","text":"John Smith"},"accent":{"selector":"div[style*='height: 3px']"}}}

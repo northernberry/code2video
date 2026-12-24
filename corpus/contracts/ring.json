@@ -1,0 +1,59 @@
+{
+  "version": "0.1-frame",
+  "master_clock": {
+    "fps": 24,
+    "frames": 72
+  },
+  "stage": {
+    "width": 800,
+    "height": 600
+  },
+  "objects": [
+    "track",
+    "arc",
+    "label"
+  ],
+  "constraints": [
+    {
+      "type": "visible_interval",
+      "id": "track",
+      "start": 0,
+      "end": 72,
+      "tolerance": 0
+    },
+    {
+      "type": "visible_interval",
+      "id": "arc",
+      "start": 0,
+      "end": 72,
+      "tolerance": 0
+    },
+    {
+      "type": "visible_interval",
+      "id": "label",
+      "start": 31,
+      "end": 72,
+      "tolerance": 0
+    },
+    {
+      "type": "no_overlap",
+      "a": "track",
+      "b": "arc",
+      "max_ratio": 0
+    },
+    {
+      "type": "safe_area",
+      "id": "track",
+      "margin": 20
+    }
+  ],
+  "declared_overlaps": [
+    {
+      "a": "track",
+      "b": "arc",
+      "start": 0,
+      "end": 72,
+      "reason": "The progress stroke intentionally shares the background ring geometry."
+    }
+  ]
+}

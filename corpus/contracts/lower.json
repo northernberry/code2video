@@ -1,0 +1,32 @@
+{
+  "version": "0.1-frame",
+  "master_clock": {
+    "fps": 30,
+    "frames": 58
+  },
+  "stage": {
+    "width": 960,
+    "height": 540
+  },
+  "objects": [
+    "name",
+    "accent"
+  ],
+  "constraints": [
+    {
+      "type": "visible_interval",
+      "id": "name",
+      "start": 23,
+      "end": 58,
+      "tolerance": 0
+    },
+    {
+      "type": "visible_interval",
+      "id": "accent",
+      "start": 7,
+      "end": 58,
+      "tolerance": 0
+    }
+  ],
+  "declared_overlaps": []
+}

@@ -1,0 +1,41 @@
+{
+  "protocol": 1,
+  "definition": "Six separate upstream scenes in two registered hosts; no independent human annotations; one injected fault per scene. Frozen before measurements.",
+  "revisions": {
+    "rve": "6209b724798e48ff395f8df1a6fa2d26082372b5",
+    "life": "02c7a84241da7010b5f59c420b0110aafd1d6f0d"
+  },
+  "sha256": {
+    "contracts/chart.json": "aead5eb2611fd07803f829b30e0234547a08496e2f3d5220681ce61327343b01",
+    "contracts/count.json": "c1ff0a0dee8d649e25e43e834b76a0c8ca6b83cda1799cba203d86f6010f0ad8",
+    "contracts/lower.json": "03637ed096b2176710ac11719f331064f820ca419f5da7518cdded45333fc85d",
+    "contracts/ring.json": "d76be177afab2fd645d21645383d49920ad7bf8bfa3e2354b73f8062ab523835",
+    "contracts/skills.json": "b9924f8632cdddeb70d4d0a2b9304d7021b1724cd4624721f7f8fc7585a93aa9",
+    "contracts/toggle.json": "ea97cc1d2fabfcba56dc0bcc93a0bc67ab1726b53a436e49629312ce1d506b54",
+    "geometry.json": "285a9f5f133f67612e89bb3c6c28261542feb40301cd68e948fb7d7d3f592b04",
+    "life/chart.json": "5b172e2725af980f0d01d68bbe6aace586b489af6461388d791fa6442250e79c",
+    "life/entry.tsx": "a6ef4796db24dafd7fc754df8df9b49fdddab89aa3d1554fc6d79995f44b029c",
+    "life/ring.json": "ebabccd41b1ee1262eff9ef3085d000d7b5945b0d0f9334cafb90ad5ab24e64e",
+    "life/toggle.json": "e90af97c2a1ca5f96c986ecf9b5f73db1f99af8c814b011ad1d4cf1014f9f2cd",
+    "life/upstream/src/common/fonts.ts": "8d226923944f8afe84fd87357c805705ee1adffa1377ac698a0a6d151c4ae3ac",
+    "rve/count.json": "23c43609278d45bf2d94a8f2ae979a40b7d5f50213ac8d79a16e6f6652cc76d1",
+    "rve/entry.tsx": "bf786f19feee9a2cf68193375a3bc2d20201287828aae1a95dcd91aa19316b23",
+    "rve/lower.json": "79a457619501135f96a350250a2eb0b93e2ccdce6f12e41f54e583b69922c631",
+    "rve/public/calibration.svg": "cadfb9fbeb3e6c5a29503b50b6aa23725a5ccd307897d60256f254f5d40db58f",
+    "rve/skills.json": "16c5c23cff73d8a1682bb1cc71823d4b54a9a38f06926d3ea46a6d68b69e0021"
+  },
+  "upstream_blobs": {
+    "life/upstream/LICENSE": "b06e3f4b34a03f59f78033e29f7efb00ac7965ae",
+    "life/upstream/src/common/colors.ts": "6fb2327b07a76fb63a069a017757daa6d9a9a0c9",
+    "life/upstream/src/common/easing.ts": "99ffda0d80e2a7fcc9e7b4918cf4d67a009268b7",
+    "life/upstream/src/common/index.ts": "cd8bb94b211772beb5a3dfd3e36b426fbf16c8bc",
+    "life/upstream/src/common/utils.ts": "215b192b721810053dcb2e0d161824deec4f390b",
+    "life/upstream/src/scenes/DataAnimations/DataBarChart.tsx": "40382c98c8012735fc1b2cb1ec9348efc7dfff26",
+    "life/upstream/src/scenes/ShapeAnimations/ShapeCircularProgress.tsx": "635c3f763776eec8e76f1cdd5dd4b32c0f48728e",
+    "life/upstream/src/scenes/UIAnimations/UIToggle.tsx": "1234d549fa5c3827841ee3b1fb30232a0c7a92b6",
+    "rve/upstream/README.md": "114ca9231a322005d33b64afb7324642def9a458",
+    "rve/upstream/templates/countdown-timer.tsx": "a7f6f7899f6a1efe53590e39560ab4ed131a6388",
+    "rve/upstream/templates/lower-third.tsx": "b444b94a72ca23c0183a39bb20612fbbcd2866c3",
+    "rve/upstream/templates/progress-bars.tsx": "e06740558e4971eea822fa782e4c0f72d2c8549e"
+  }
+}
