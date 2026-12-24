@@ -1,9 +1,9 @@
-import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {digest} from './contracts.mjs';
+import {execFf} from './ffbin.mjs';
 export const anchorRate=16000, block=80; // 5 ms; no assumption about the requested frame number.
-function pcm(path){const b=execFileSync(process.env.C2V_FFMPEG||'ffmpeg',['-nostdin','-v','error','-threads','1','-i',path,'-map','0:a:0','-ac','1','-ar',String(anchorRate),'-f','s16le','pipe:1'],{maxBuffer:24*1024*1024,timeout:20000});return Int16Array.from({length:b.length/2},(_,i)=>b.readInt16LE(i*2));}
+function pcm(path){const b=execFf('ffmpeg',['-nostdin','-v','error','-threads','1','-i',path,'-map','0:a:0','-ac','1','-ar',String(anchorRate),'-f','s16le','pipe:1'],{maxBuffer:24*1024*1024,timeout:20000});return Int16Array.from({length:b.length/2},(_,i)=>b.readInt16LE(i*2));}
 export function energy(samples){const a=[];for(let i=0;i+block<=samples.length;i+=block){let sum=0;for(let j=i;j<i+block;j++)sum+=samples[j]*samples[j];a.push(Math.sqrt(sum/block));}return a;}
 export function locateReference(refPCM,mixPCM){
   const r=energy(refPCM),m=energy(mixPCM);if(r.length<8||r.length>800||m.length>36000||m.length<r.length)return null;

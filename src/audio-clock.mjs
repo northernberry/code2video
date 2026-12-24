@@ -1,7 +1,7 @@
-import {execFileSync} from 'node:child_process';
 import {readFileSync,realpathSync,statSync} from 'node:fs';
 import {isAbsolute,relative,resolve,sep} from 'node:path';
 import {digest,safeAssetPath} from './contracts.mjs';
+import {execFf} from './ffbin.mjs';
 
 // Actual local file, not an author-supplied duration. Keep integer ticks and a rational
 // time base so an exclusive end exactly on the last sample is legal at any integer fps.
@@ -12,7 +12,7 @@ export function inspectAudioAsset(publicDir,source){
     const path=realpathSync(resolve(publicDir,source)),rel=relative(realpathSync(publicDir),path);
     if(!rel||isAbsolute(rel)||rel==='..'||rel.startsWith('..'+sep)||!statSync(path).isFile()||statSync(path).size>64*1024*1024)return {issue:'not a bounded project asset'};
     const hash=digest(readFileSync(path));
-    const {streams}=JSON.parse(execFileSync(process.env.C2V_FFPROBE||'ffprobe',['-v','error','-protocol_whitelist','file,pipe',
+    const {streams}=JSON.parse(execFf('ffprobe',['-v','error','-protocol_whitelist','file,pipe',
       '-select_streams','a','-show_entries','stream=duration_ts,time_base','-of','json',path],{encoding:'utf8',timeout:15000,maxBuffer:256*1024}));
     if(streams?.length!==1||!Number.isSafeInteger(streams[0].duration_ts)||streams[0].duration_ts<=0||!/^([1-9]\d*)\/([1-9]\d*)$/.test(streams[0].time_base))return {sha256:hash,issue:'no unique measured audio duration'};
     return {sha256:hash,ticks:streams[0].duration_ts,time_base:streams[0].time_base};

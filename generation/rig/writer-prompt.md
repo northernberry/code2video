@@ -13,11 +13,11 @@
   2. **真实相机推拉、景别缩放与洁净转场（兑现 `beat.staging.framing / camera / transition`）**：L2 只负责全片统一世界尺度、不含 `camera` 实体；**每拍 `staging.framing`（远/中/近/特写景别缩放）与 `staging.camera`（推拉摇移、跟随构图、连续一镜到底及“推入某物体填满画面”）一律在 L2 统一世界尺度之上，通过单个外层 `<g data-c2v-id="camera" transform={...}>` 的等比平移与缩放实现**，**绝不用放大色块或遮罩实体糊住主体来冒充镜头推进**；**相机 `scale` 与平移量严禁做低精度截断（如 `toFixed(2)` 会在缓慢推镜时引发周期性画面跳动，至少保留 5 位小数或直接传原始有限数值）**；严格按 `beat.staging.transition` 衔接拍间切换，**杜绝意外空屏白/黑淡出或跨拍叠化导致的双曝光鬼影**。
   3. **确定性前后遮挡（遵循 `attachLayers` 与 `entity.layer`）**：严格按照 `rigSummary.attachLayers` 及每帧 `rig.entities[id].layer` 决定父子遮挡先后——声明 `"behind"` 的子实体/配件（如躯干后的书包）先画在宿主下层，声明 `"front"` 的（如衣领前纽扣、胸前饰物、前景手持物）后画在宿主上层；若 `layer` 随帧切换则按当前帧值动态排布。其余局部遮挡（如咀嚼遮挡、手握签柄、前景层次）按自然视觉逻辑编排 JSX 次序与矢量遮罩。
   4. **材质视觉外观、连续 morph 与细腻表演**：L2 负责弹簧/形变曲线与状态/事件切点，你负责有机造型、材质光影、接触阴影、表情演出，以及同一 L2 运动载体在状态切换前后的平滑连续形态插值（morph）。
-  5. **声音边界**：当前 rig 管线为无声视觉输出，不负责音频或静默音轨。
+  5. **声音边界与只读音画联动**：全部 `<Audio>` 音轨由打包外壳 `entry.jsx` 从离线混音真值确定性挂载，**`Scene.jsx` 严禁导入或渲染 `<Audio>` / `<Html5Audio>` / `<Video>` / `<OffthreadVideo>` / `@remotion/media` / `staticFile` 或音频文件**；当任务启用音频时，通过独立只读 prop `audio`（`{ rms, busRms: { narration, sfx, bgm }, speaking, activeCues, events }`）驱动字幕高亮、口型微动、声波起伏或音乐节拍呼应（无声任务时 `audio` 为 `undefined`/`null`）。
 
 ### 接口约定与世界锚点消费
-- **导入**：必须 `import React from 'react';`；仅在确需使用可选便利包装组件时才按需导入 `import { RigGroup, RigEntity, RigPin, RigLimb } from './rig-wrappers.js';`（不得依赖网络、外部图片、`Math.random()` 或任何其他未声明包）。
-- **默认导出**：`export default function Scene({ frame, beat, style, rig })`
+- **导入白名单**：仅允许导入 `import React from 'react';`、`remotion` 中的纯计算工具（禁止媒体组件与 `staticFile`），以及按需导入 `import { RigGroup, RigEntity, RigPin, RigLimb } from './rig-wrappers.js';`（不得导入 `./direction.json`、不得访问 `window`/`globalThis`/`remotion_*`、不得依赖网络或 `Math.random()`）。
+- **默认导出**：`export default function Scene({ frame, beat, style, rig, audio })`
   - `frame`：当前绝对帧 `[0, rig.frames)`；`rig.frames` 为总帧数，`rig.fps` 为帧率。
   - `beat`：当前帧所属的第一层分镜段对象（含 `id / start / end / before / focus / cue / after / copy / techniques / present / action` 及可选 `staging: { framing, camera, environment: { background, midground, lighting }, blocking, transition }`），结合创作期 `sceneRequest` 传入的公开原题 `input` 与 `storyboardForL3`（含 `known` 原句、`assets`、`arc`）用于核对原题硬要求、读取段落文案、镜头景别、三层布景与转场方式。
   - `style`：第一层风格与美术指导对象（含 `principle / avoid / accent / techniques` 及可选 `palette / visualGrammar / lookSheet`），用于统一全片色板、媒介与线条质感、造型表、主强调色与视觉手法。

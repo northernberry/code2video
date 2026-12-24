@@ -96,6 +96,40 @@ const stagingEnvironmentForm = object({
   lighting: text,
 });
 
+const audioCueForm = object({
+  id,
+  event: id,
+  beat: id,
+  kind: text,
+  description: text,
+  asset: text,
+}, ['id', 'kind', 'description']);
+
+const audioBgmForm = object({
+  style: text,
+  asset: text,
+  duckOnSpeech: { type: 'boolean' },
+}, ['style']);
+
+const storyboardAudioForm = object({
+  mood: text,
+  bgm: audioBgmForm,
+  cues: list(audioCueForm, 0),
+}, ['mood', 'cues']);
+
+const narrationId = { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_-]{0,53}$' };
+
+const beatNarrationForm = object({
+  id: narrationId,
+  text,
+  language: text,
+  speaker: text,
+  voice: text,
+  asset: text,
+  padBeforeFrames: frame,
+  padAfterFrames: { type: 'integer', minimum: 1 },
+}, ['id', 'text']);
+
 const beatStagingForm = object({
   framing: text,
   camera: text,
@@ -131,6 +165,7 @@ function makeStoryboardForm(strict = false) {
       : ['principle', 'avoid', 'accent', 'techniques']),
     concept: text,
     arc: text,
+    audio: storyboardAudioForm,
     beats: list(object({
       id,
       start: frame,
@@ -148,6 +183,7 @@ function makeStoryboardForm(strict = false) {
       rules: references(0),
       events: list(beatEventForm, 0),
       staging: beatStagingForm,
+      narration: beatNarrationForm,
     }, strict
       ? ['id', 'start', 'end', 'before', 'focus', 'cue', 'after', 'action', 'copy', 'present', 'techniques', 'staging']
       : ['id', 'start', 'end', 'before', 'focus', 'cue', 'after', 'action', 'copy', 'present', 'techniques']), 1),
@@ -166,6 +202,7 @@ export function storyboardRequest(brief, options = {}) {
   const requireDirectorStaging = opts.requireDirectorStaging ?? true;
   const input = publicAuthorBrief(brief);
   const d = deliveryContract(input);
+  const requireAudio = opts.requireAudio ?? Boolean(d.audio_required);
   if (typeof input.brief !== 'string' || !input.brief.trim() || !d.frame_count || !Number.isInteger(d.fps) ||
       d.frame_count / d.fps < d.duration_s[0] || d.frame_count / d.fps > d.duration_s[1]) {
     throw storyboardError('C2V_STORYBOARD_INPUT', 'Need original brief and consistent fixed frames');
@@ -193,6 +230,8 @@ export function storyboardRequest(brief, options = {}) {
     'style.lookSheet': '可选（新导演模式默认必填，非空）造型表 [{ target, visualCues, proportion? }]；target 不可重复且须属于本分镜已声明的身份（实体或 entity.part）；完整造型流向 L3，proportion 投影给 L2 作为比例参考。',
     arc: '可选（新导演模式默认必填）顶层全片节奏、光影与情绪演进弧线；仅流向 L3。',
     'beats[].staging': '可选（全有或全无；新导演模式默认必填）每拍镜头与场面调度 { framing, camera, environment: { background, midground, lighting }, blocking, transition }；staging 全部字段严禁出现 @id（仅 beats[].action 允许 @id）；environment 仅流向 L3 且不得用普通名词重复描写本拍 present 中已声明的实体；transition 说明本拍如何切入（承接上一拍）与/或切出（衔接下一拍），首拍写开场切入、末拍写收尾或循环衔接。',
+    audio: '可选（当 requireAudio 为真时必填）纯语义声音设计 { mood, bgm?: { style, asset?, duckOnSpeech? }, cues: [{ id, event?, beat?, kind, description, asset? }] }；不写帧号与分贝数值，event 须引用已声明的 beats[].events[].id，beat 须引用已声明的 beats[].id，严禁出现 @id。',
+    'beats[].narration': '可选单人旁白 { id (≤54字符), text, language?, speaker?, voice?, asset?, padBeforeFrames?, padAfterFrames? (>=1) }；不写帧号，由资产层实测真实语音时长并按固定拍窗校验。',
   };
   const instructions = readFileSync(new URL('./director-prompt.md', import.meta.url), 'utf8');
   return {
@@ -202,6 +241,7 @@ export function storyboardRequest(brief, options = {}) {
     fieldGuide,
     instructions,
     requireDirectorStaging: Boolean(requireDirectorStaging),
+    requireAudio: Boolean(requireAudio),
   };
 }
 
@@ -266,6 +306,7 @@ function normalizeBeatEvents(storyboard) {
 export function checkStoryboard(brief, storyboard, options = {}) {
   const opts = options ?? {};
   const requireDirectorStaging = opts.requireDirectorStaging ?? false;
+  const requireAudio = opts.requireAudio ?? false;
   const req = storyboardRequest(brief);
   if (Array.isArray(storyboard?.missing) && storyboard.missing.length && storyboard.missing.every(s => typeof s === 'string' && s.trim())) {
     throw storyboardError('C2V_STORYBOARD_MISSING', 'Unresolved input: ' + storyboard.missing.join('; '), { missing: storyboard.missing });
@@ -527,6 +568,85 @@ export function checkStoryboard(brief, storyboard, options = {}) {
       throw storyboardError('C2V_STORYBOARD_DIRECTOR_INCOMPLETE',
         `Strict director staging mode missing required field(s): ${desc.join(', ')}`,
         { missing, missingStagingBeats });
+    }
+  }
+
+  // 5. Optional pure-semantic audio block & per-beat narration mechanical checks
+  const beatIdSet = new Set(beats.map(b => b.id));
+  const hasAudioBlock = storyboard.audio !== undefined;
+  const narrationBeats = beats.filter(b => b.narration !== undefined);
+  if (requireAudio === true && !hasAudioBlock && narrationBeats.length === 0) {
+    throw storyboardError('C2V_STORYBOARD_AUDIO_REQUIRED',
+      'Audio is required for this request: provide top-level audio block or at least one beat narration');
+  }
+  const seenNarrationIds = new Set();
+  for (const b of narrationBeats) {
+    const nar = b.narration;
+    if (seenNarrationIds.has(nar.id)) {
+      throw storyboardError('C2V_STORYBOARD_AUDIO_REF', `Duplicate narration id "${nar.id}"`, { id: nar.id, beat: b.id });
+    }
+    seenNarrationIds.add(nar.id);
+    if (nar.asset !== undefined && !usedAssets.has(nar.asset)) {
+      throw storyboardError('C2V_STORYBOARD_AUDIO_REF',
+        `Narration "${nar.id}" references undeclared asset "${nar.asset}"`,
+        { id: nar.id, asset: nar.asset });
+    }
+    for (const token of findStagingMentions(nar.text)) {
+      throw storyboardError('C2V_STORYBOARD_STAGING_MENTION',
+        `beats[${b.id}].narration.text must not contain @id mention (${token})`,
+        { beat: b.id, field: 'narration.text', token });
+    }
+  }
+  if (hasAudioBlock) {
+    const aud = storyboard.audio;
+    for (const token of findStagingMentions(aud.mood)) {
+      throw storyboardError('C2V_STORYBOARD_STAGING_MENTION',
+        `audio.mood must not contain @id mention (${token})`,
+        { field: 'audio.mood', token });
+    }
+    if (aud.bgm) {
+      if (aud.bgm.asset !== undefined && !usedAssets.has(aud.bgm.asset)) {
+        throw storyboardError('C2V_STORYBOARD_AUDIO_REF',
+          `audio.bgm references undeclared asset "${aud.bgm.asset}"`,
+          { asset: aud.bgm.asset });
+      }
+      for (const token of findStagingMentions(aud.bgm.style)) {
+        throw storyboardError('C2V_STORYBOARD_STAGING_MENTION',
+          `audio.bgm.style must not contain @id mention (${token})`,
+          { field: 'audio.bgm.style', token });
+      }
+    }
+    const seenCueIds = new Set();
+    for (const cue of aud.cues ?? []) {
+      if (seenCueIds.has(cue.id)) {
+        throw storyboardError('C2V_STORYBOARD_AUDIO_REF', `Duplicate audio cue id "${cue.id}"`, { id: cue.id });
+      }
+      seenCueIds.add(cue.id);
+      if (cue.event === undefined && cue.beat === undefined) {
+        throw storyboardError('C2V_STORYBOARD_AUDIO_REF',
+          `Audio cue "${cue.id}" must reference at least one of event or beat`,
+          { id: cue.id });
+      }
+      if (cue.event !== undefined && !eventById.has(cue.event)) {
+        throw storyboardError('C2V_STORYBOARD_AUDIO_REF',
+          `Audio cue "${cue.id}" references undeclared storyboard event "${cue.event}"`,
+          { id: cue.id, event: cue.event });
+      }
+      if (cue.beat !== undefined && !beatIdSet.has(cue.beat)) {
+        throw storyboardError('C2V_STORYBOARD_AUDIO_REF',
+          `Audio cue "${cue.id}" references undeclared beat "${cue.beat}"`,
+          { id: cue.id, beat: cue.beat });
+      }
+      if (cue.asset !== undefined && !usedAssets.has(cue.asset)) {
+        throw storyboardError('C2V_STORYBOARD_AUDIO_REF',
+          `Audio cue "${cue.id}" references undeclared asset "${cue.asset}"`,
+          { id: cue.id, asset: cue.asset });
+      }
+      for (const token of findStagingMentions(cue.description)) {
+        throw storyboardError('C2V_STORYBOARD_STAGING_MENTION',
+          `audio.cues[${cue.id}].description must not contain @id mention (${token})`,
+          { field: `audio.cues.${cue.id}.description`, token });
+      }
     }
   }
 
@@ -1923,6 +2043,7 @@ export function projectStoryboardForL2(storyboard) {
     }
   }
   const techMap = new Map((storyboard.style?.techniques ?? []).map(t => [t.id, t]));
+  const hasAudio = Boolean(storyboard.audio) || (storyboard.beats ?? []).some(b => Boolean(b.narration));
   return {
     briefHash: storyboard.briefHash,
     concept: storyboard.concept,
@@ -1930,6 +2051,21 @@ export function projectStoryboardForL2(storyboard) {
       figureScale: storyboard.style?.visualGrammar?.figureScale ?? null,
       lookSheetProportions,
     },
+    ...(hasAudio ? {
+      audioIntent: {
+        hasBgm: Boolean(storyboard.audio?.bgm),
+        cues: (storyboard.audio?.cues ?? []).map(c => ({
+          id: c.id,
+          ...(c.event !== undefined ? { event: c.event } : {}),
+          ...(c.beat !== undefined ? { beat: c.beat } : {}),
+          kind: c.kind,
+        })),
+        narrations: (storyboard.beats ?? []).filter(b => b.narration).map(b => ({
+          id: b.narration.id,
+          beatId: b.id,
+        })),
+      },
+    } : {}),
     beats: (storyboard.beats ?? []).map(b => ({
       id: b.id,
       start: b.start,
@@ -1974,6 +2110,7 @@ export function projectStoryboardForL3(storyboard) {
     concept: storyboard.concept,
     arc: storyboard.arc ?? null,
     style: structuredClone(storyboard.style),
+    ...(storyboard.audio ? { audioMood: storyboard.audio.mood } : {}),
     beats: (storyboard.beats ?? []).map(b => ({
       id: b.id,
       start: b.start,
@@ -1987,17 +2124,19 @@ export function projectStoryboardForL3(storyboard) {
       present: [...(b.present ?? [])],
       action: b.action,
       staging: b.staging !== undefined ? structuredClone(b.staging) : null,
+      ...(b.narration ? { narration: { id: b.narration.id, text: b.narration.text, speaker: b.narration.speaker ?? 'narrator' } } : {}),
     })),
   };
 }
 
-// Request-bound storyboard checker: automatically enforces the strictness flag carried by storyboardRequest().
+// Request-bound storyboard checker: automatically enforces the strictness flags carried by storyboardRequest().
 export function checkStoryboardForRequest(req, storyboard) {
   if (!req || typeof req !== 'object' || !req.input) {
     throw storyboardError('C2V_STORYBOARD_INPUT', 'Expected storyboardRequest packet for checkStoryboardForRequest');
   }
   return checkStoryboard(req.input, storyboard, {
     requireDirectorStaging: Boolean(req.requireDirectorStaging),
+    requireAudio: Boolean(req.requireAudio),
   });
 }
 
@@ -2011,6 +2150,13 @@ export function rigPlanRequest(brief, storyboard, options = {}) {
     input,
     briefHash: storyboard.briefHash,
     storyboardForL2: projectStoryboardForL2(storyboard),
+    ...(opts.audioManifest ? {
+      audioManifestSummary: {
+        fps: opts.audioManifest.fps,
+        frames: opts.audioManifest.frames,
+        narrationSchedule: opts.audioManifest.narrationSchedule,
+      },
+    } : {}),
     instructions,
   };
 }
@@ -2033,6 +2179,7 @@ export function sceneRequest(brief, storyboard, rigPlan, compiled = null, option
     briefHash: storyboard.briefHash,
     storyboardForL3: projectStoryboardForL3(storyboard),
     rigSummary,
+    ...(opts.compiledAudio ? { audioSummary: opts.compiledAudio.summary } : {}),
     instructions,
   };
 }

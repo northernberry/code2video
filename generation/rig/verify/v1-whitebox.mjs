@@ -2,6 +2,7 @@
 // 100% task-agnostic: consumes only generic project.json, direction.json, compileRig, storyboard checks,
 // and unmodified scanBindings() from scripts/relation-probe/binding/scan.mjs.
 
+import { parse as babelParse } from '@babel/parser';
 import { bundle } from '@remotion/bundler';
 import { chromium } from 'playwright-core';
 import { createServer } from 'node:http';
@@ -9,14 +10,27 @@ import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { cp, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { digest, readJSON } from '../../../src/contracts.mjs';
+import { digest, readJSON, safeAssetPath } from '../../../src/contracts.mjs';
 import { descriptor } from '../../../src/project.mjs';
+import { checkAudioClip, inspectAudioAsset } from '../../../src/audio-clock.mjs';
+import { checkMedia, probeMedia } from '../../../src/media.mjs';
+import { execFf } from '../../../src/ffbin.mjs';
 import { compileRig } from '../compile.mjs';
 import {
   auditRigAgainstStoryboard,
   checkStoryboard,
   extractStoryboardIdentities,
 } from '../storyboard.mjs';
+import { CANONICAL_SAMPLE_RATE, decodeWavPcm16 } from '../audio-assets.mjs';
+import {
+  AUDIO_EVENT_PREFIX,
+  compileAudioPlan,
+  expectedAudioAnchorEvents,
+  findRealizersForL1Event,
+  hasStoryboardAudio,
+  mixAudioPlan,
+  validateAudioPlan,
+} from '../audio.mjs';
 import { scanBindings } from '../../../scripts/relation-probe/binding/scan.mjs';
 
 export const DEFAULT_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
@@ -115,6 +129,204 @@ async function waitRemotionReady(page) {
   if (await page.evaluate(() => window.remotion_cancelledError !== undefined)) {
     throw new Error('Project cancelled its render');
   }
+}
+
+// Browser-side helper: collects ALL registered Remotion assets without src filtering.
+// Captures audio, inline-audio (@remotion/media), video, artifact, etc. across every frame.
+function collectAllRemotionAssets({ expectedMixSource }) {
+  if (typeof window.remotion_collectAssets !== 'function') {
+    return { available: false, assets: [], mixAudio: [] };
+  }
+  const raw = window.remotion_collectAssets() || [];
+  const expectedUrl = expectedMixSource
+    ? new URL(
+        (window.remotion_staticBase || '') +
+          '/' +
+          expectedMixSource
+            .split('/')
+            .map(encodeURIComponent)
+            .join('/'),
+        location.href
+      ).href
+    : null;
+  const assets = raw.map(a => ({
+    type: a?.type ?? null,
+    id: a?.id ?? null,
+    src: a?.src ?? null,
+    frame: a?.frame ?? null,
+    mediaFrame: a?.mediaFrame ?? null,
+    playbackRate: a?.playbackRate ?? null,
+    matchesMix: Boolean(expectedUrl && a?.type === 'audio' && a?.src === expectedUrl),
+  }));
+  const mixAudio = assets
+    .filter(a => a.matchesMix)
+    .map(a => ({
+      source: expectedMixSource,
+      id: a.id,
+      master: a.frame,
+      media: a.mediaFrame,
+      rate: a.playbackRate,
+    }));
+  return { available: true, assets, mixAudio };
+}
+
+// ============================================================================
+// AST Scene Import & Global Whitelist Firewall (blocks private/rogue audio)
+// ============================================================================
+const ALLOWED_SCENE_IMPORTS = new Set(['react', 'remotion', './rig-wrappers.js', './rig-wrappers.mjs']);
+const FORBIDDEN_REMOTION_IMPORTS = new Set([
+  'Audio',
+  'Html5Audio',
+  'Video',
+  'OffthreadVideo',
+  'staticFile',
+  'continueRender',
+  'delayRender',
+  'cancelRender',
+]);
+const FORBIDDEN_CALLS = new Set(['require', 'eval', 'Function']);
+const FORBIDDEN_CTORS = new Set(['Function', 'Audio', 'AudioContext', 'webkitAudioContext', 'OfflineAudioContext']);
+const FORBIDDEN_GLOBALS = new Set(['window', 'globalThis', 'require', 'eval']);
+const FORBIDDEN_JSX_TAGS = new Set(['audio', 'video', 'Audio', 'Html5Audio', 'Video', 'OffthreadVideo']);
+
+export function checkSceneAudioFirewall(sceneCode) {
+  if (typeof sceneCode !== 'string') {
+    return {
+      ok: false,
+      violations: [{ code: 'V1_SCENE_PARSE_ERROR', message: 'Scene source must be a string' }],
+    };
+  }
+  let ast;
+  try {
+    ast = babelParse(sceneCode, {
+      sourceType: 'module',
+      plugins: ['jsx', 'typescript'],
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      violations: [{ code: 'V1_SCENE_PARSE_ERROR', message: `Failed to parse Scene.jsx: ${err.message}` }],
+    };
+  }
+
+  const violations = [];
+  const push = (code, message, node) => {
+    violations.push({
+      code,
+      message,
+      line: node?.loc?.start?.line ?? null,
+    });
+  };
+
+  const checkImportSource = (sourceVal, node) => {
+    if (!ALLOWED_SCENE_IMPORTS.has(sourceVal)) {
+      push('V1_SCENE_FORBIDDEN_IMPORT', `Forbidden import source in Scene.jsx: "${sourceVal}"`, node);
+      return false;
+    }
+    return true;
+  };
+
+  function visit(node, parent = null, key = null) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, parent, key);
+      return;
+    }
+    const t = node.type;
+    if (!t) return;
+
+    if (t === 'ImportDeclaration') {
+      const src = node.source?.value;
+      if (checkImportSource(src, node) && src === 'remotion') {
+        for (const spec of node.specifiers ?? []) {
+          if (spec.type === 'ImportNamespaceSpecifier' || spec.type === 'ImportDefaultSpecifier') {
+            push('V1_SCENE_FORBIDDEN_IMPORT', `Namespace/default import from "remotion" is forbidden in Scene.jsx`, spec);
+          } else if (spec.type === 'ImportSpecifier') {
+            const imported = spec.imported?.name ?? spec.imported?.value;
+            if (FORBIDDEN_REMOTION_IMPORTS.has(imported)) {
+              push('V1_SCENE_FORBIDDEN_IMPORT', `Forbidden remotion import "${imported}" in Scene.jsx`, spec);
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    if ((t === 'ExportNamedDeclaration' || t === 'ExportAllDeclaration') && node.source) {
+      checkImportSource(node.source.value, node);
+    }
+
+    if (t === 'ImportExpression') {
+      push('V1_SCENE_FORBIDDEN_DYNAMIC_IMPORT', 'Dynamic import() is forbidden in Scene.jsx', node);
+    }
+
+    if (t === 'CallExpression') {
+      if (node.callee?.type === 'Import') {
+        push('V1_SCENE_FORBIDDEN_DYNAMIC_IMPORT', 'Dynamic import() is forbidden in Scene.jsx', node);
+      } else if (node.callee?.type === 'Identifier' && FORBIDDEN_CALLS.has(node.callee.name)) {
+        push('V1_SCENE_FORBIDDEN_CALL', `Forbidden call "${node.callee.name}()" in Scene.jsx`, node);
+      }
+    }
+
+    if (t === 'NewExpression' && node.callee?.type === 'Identifier' && FORBIDDEN_CTORS.has(node.callee.name)) {
+      push('V1_SCENE_FORBIDDEN_CALL', `Forbidden constructor "new ${node.callee.name}()" in Scene.jsx`, node);
+    }
+
+    if (t === 'JSXOpeningElement') {
+      if (node.name?.type === 'JSXIdentifier' && FORBIDDEN_JSX_TAGS.has(node.name.name)) {
+        push('V1_SCENE_FORBIDDEN_JSX', `Forbidden JSX media element <${node.name.name}> in Scene.jsx`, node);
+      } else if (node.name?.type === 'JSXMemberExpression') {
+        const propName = node.name.property?.name;
+        if (FORBIDDEN_JSX_TAGS.has(propName)) {
+          push('V1_SCENE_FORBIDDEN_JSX', `Forbidden JSX media element <...${propName}> in Scene.jsx`, node);
+        }
+      }
+    }
+
+    if (t === 'MemberExpression' || t === 'OptionalMemberExpression') {
+      if (!node.computed && node.property?.type === 'Identifier') {
+        const p = node.property.name;
+        if (p === 'defaultView' || p.startsWith('remotion_')) {
+          push('V1_SCENE_FORBIDDEN_GLOBAL', `Forbidden member access ".${p}" in Scene.jsx`, node);
+        }
+      } else if (node.computed && node.property?.type === 'StringLiteral') {
+        const p = node.property.value;
+        if (p === 'defaultView' || p.startsWith('remotion_')) {
+          push('V1_SCENE_FORBIDDEN_GLOBAL', `Forbidden member access ["${p}"] in Scene.jsx`, node);
+        }
+      }
+    }
+
+    if (t === 'Identifier') {
+      const isNonComputedProp =
+        (parent?.type === 'MemberExpression' || parent?.type === 'OptionalMemberExpression') &&
+        key === 'property' &&
+        !parent.computed;
+      const isNonComputedObjKey =
+        (parent?.type === 'ObjectProperty' || parent?.type === 'ObjectMethod') &&
+        key === 'key' &&
+        !parent.computed;
+      const isJsxAttr = parent?.type === 'JSXAttribute' && key === 'name';
+      const isBindingParamOrId =
+        (parent?.type === 'FunctionDeclaration' && key === 'id') ||
+        (parent?.type === 'LabeledStatement' && key === 'label');
+      if (!isNonComputedProp && !isNonComputedObjKey && !isJsxAttr && !isBindingParamOrId) {
+        if (FORBIDDEN_GLOBALS.has(node.name) || node.name.startsWith('remotion_')) {
+          push('V1_SCENE_FORBIDDEN_GLOBAL', `Forbidden global identifier "${node.name}" in Scene.jsx`, node);
+        }
+      }
+    }
+
+    for (const k of Object.keys(node)) {
+      if (k === 'loc' || k === 'start' || k === 'end' || k === 'leadingComments' || k === 'trailingComments' || k === 'innerComments' || k === 'extra') {
+        continue;
+      }
+      visit(node[k], node, k);
+    }
+  }
+
+  visit(ast.program, null, null);
+  return { ok: violations.length === 0, violations };
 }
 
 // Browser-side helper: checks SVG NaN/Infinity/undefined attributes and collects both stage & camera-inverse scene boxes.
@@ -295,8 +507,9 @@ export async function openProjectCaptureSession(projectDir, { chromePath, browse
     return {
       browser: activeBrowser,
       close,
-      async captureFrames(frameList, { override = {}, inspectFrame = null } = {}) {
+      async captureFrames(frameList, { override = {}, inspectFrame = null, audioClearance = null } = {}) {
         const sortedFrames = [...new Set(frameList)].sort((a, b) => a - b);
+        const targetSet = new Set(sortedFrames);
         const context = await activeBrowser.newContext({ viewport: { width: 960, height: 540 }, serviceWorkers: 'block' });
         try {
           const page = await context.newPage();
@@ -388,14 +601,33 @@ export async function openProjectCaptureSession(projectDir, { chromePath, browse
           await page.evaluate(() => document.fonts.ready.then(() => true));
 
           const samples = [];
-          for (const frame of sortedFrames) {
-            await page.evaluate(
-              ({ frame: f, id }) => window.remotion_setFrame(f, id, 1),
-              { frame, id: d.composition }
-            );
-            await waitRemotionReady(page);
-            const result = inspectFrame ? await inspectFrame(page, frame, { width, height, fps, totalFrames }) : null;
-            samples.push({ frame, data: result });
+          const audioFrameSamples = [];
+          if (audioClearance) {
+            for (let frame = 0; frame < totalFrames; frame++) {
+              await page.evaluate(
+                ({ frame: f, id }) => window.remotion_setFrame(f, id, 1),
+                { frame, id: d.composition }
+              );
+              await waitRemotionReady(page);
+              const collected = await page.evaluate(collectAllRemotionAssets, {
+                expectedMixSource: audioClearance.mixSource ?? null,
+              });
+              audioFrameSamples.push({ frame, ...collected });
+              if (targetSet.has(frame)) {
+                const result = inspectFrame ? await inspectFrame(page, frame, { width, height, fps, totalFrames }) : null;
+                samples.push({ frame, data: result });
+              }
+            }
+          } else {
+            for (const frame of sortedFrames) {
+              await page.evaluate(
+                ({ frame: f, id }) => window.remotion_setFrame(f, id, 1),
+                { frame, id: d.composition }
+              );
+              await waitRemotionReady(page);
+              const result = inspectFrame ? await inspectFrame(page, frame, { width, height, fps, totalFrames }) : null;
+              samples.push({ frame, data: result });
+            }
           }
 
           const failedFonts = await page.evaluate(async () => {
@@ -409,6 +641,7 @@ export async function openProjectCaptureSession(projectDir, { chromePath, browse
             clock: { fps, frames: totalFrames },
             stage: { width, height },
             samples,
+            audioFrameSamples,
             evidenceIssues: [...issues],
           };
         } finally {
@@ -607,6 +840,359 @@ export function verifyV1Integrity(projectDir) {
     }
   }
 
+  // 5b. AST Scene Firewall (blocks private audio/video/staticFile/window/direction imports)
+  const sceneSrc = readFileSync(join(projectDir, 'Scene.jsx'), 'utf8');
+  const sceneFirewall = checkSceneAudioFirewall(sceneSrc);
+  if (!sceneFirewall.ok) {
+    for (const v of sceneFirewall.violations) {
+      diagnostics.push({
+        code: v.code,
+        severity: 'critical',
+        layer: 'L3_drawing',
+        line: v.line,
+        message: v.message,
+      });
+    }
+  }
+
+  // 6. Audio Track Binding Integrity (when storyboard declares audio or brief requires audio)
+  const audioActive = hasStoryboardAudio(direction.storyboard);
+  const audioRequired = Boolean(direction.brief?.delivery?.audio_required);
+  let audioReport = null;
+
+  if (audioRequired && !audioActive) {
+    diagnostics.push({
+      code: 'V1_AUDIO_DOWNGRADE_DETECTED',
+      severity: 'critical',
+      layer: 'L1_L2_integrity',
+      message: 'Brief requires audio (delivery.audio_required=true) but storyboard has no audio block or narration',
+    });
+  }
+
+  if (audioActive) {
+    const audioDiagnosticsStart = diagnostics.length;
+    const audioCompilerPath = join(projectDir, 'rig-audio.js');
+    const hasAudioCompiler = existsSync(audioCompilerPath);
+    if (!hasAudioCompiler) {
+      diagnostics.push({
+        code: 'V1_PROJECT_MISSING_FILES',
+        severity: 'critical',
+        layer: 'L1_L2_integrity',
+        missingFiles: ['rig-audio.js'],
+        message: 'Missing required audio project file: rig-audio.js',
+      });
+    }
+
+    const audioManifest = direction.audioManifest ?? null;
+    const audioPlan = direction.audioPlan ?? null;
+    const compiledAudioReceipt = direction.compiledAudioReceipt ?? null;
+    if (!audioManifest || !audioPlan || !compiledAudioReceipt) {
+      diagnostics.push({
+        code: 'V1_AUDIO_METADATA_MISSING',
+        severity: 'critical',
+        layer: 'L1_L2_integrity',
+        message: 'Audio-active project is missing audioManifest, audioPlan, or compiledAudioReceipt in direction.json',
+      });
+    }
+
+    const publicDir = projectDesc?.publicDir ? join(projectDir, projectDesc.publicDir) : join(projectDir, 'public');
+    const mixPublicPath = compiledAudioReceipt?.mixPublicPath ?? null;
+    const mixSource = compiledAudioReceipt?.mixSource ?? null;
+    const mixDiskPath = mixPublicPath ? join(projectDir, mixPublicPath) : null;
+    const mixDiskBuf = mixDiskPath && existsSync(mixDiskPath) ? readFileSync(mixDiskPath) : null;
+    const audioCompilerSrc = hasAudioCompiler ? readFileSync(audioCompilerPath, 'utf8') : null;
+    const repoAudioCompilerSrc = readFileSync(new URL('../audio.mjs', import.meta.url), 'utf8');
+    const repoAudioCompilerHash = digest(repoAudioCompilerSrc);
+
+    const audioComputedHashes = {
+      audioManifest: audioManifest ? digest(JSON.stringify(audioManifest)) : null,
+      audioPlan: audioPlan ? digest(JSON.stringify(audioPlan)) : null,
+      audioCompiler: audioCompilerSrc !== null ? digest(audioCompilerSrc) : null,
+      mixWav: mixDiskBuf ? digest(mixDiskBuf) : null,
+    };
+    const compilerDrift = Boolean(audioComputedHashes.audioCompiler && audioComputedHashes.audioCompiler !== repoAudioCompilerHash);
+
+    for (const field of ['audioManifest', 'audioPlan', 'audioCompiler', 'mixWav']) {
+      const expected = typeof declaredHashes[field] === 'string' ? declaredHashes[field] : null;
+      const actual = audioComputedHashes[field];
+      const ok = Boolean(expected && actual && expected === actual);
+      hashChecks[field] = { ok, expected, actual };
+      if (!ok) {
+        hashesOk = false;
+        diagnostics.push({
+          code: 'V1_HASH_MISMATCH',
+          severity: 'critical',
+          layer: 'L1_L2_integrity',
+          field,
+          expected,
+          actual,
+          message: `SHA-256 hash mismatch for "${field}" (declared=${expected}, computed=${actual})`,
+        });
+      }
+    }
+
+    // Verify all frozen source assets on disk (SHA-256 + ffprobe rational duration, any issue = hard fail)
+    const sourceBuffers = {};
+    const assetChecks = {};
+    let assetsOk = true;
+    if (audioManifest?.assets && typeof audioManifest.assets === 'object') {
+      for (const [assetId, asset] of Object.entries(audioManifest.assets)) {
+        if (!asset?.source || !safeAssetPath(asset.source) || !asset?.publicPath) {
+          assetsOk = false;
+          assetChecks[assetId] = { ok: false, reason: 'invalid_asset_path' };
+          diagnostics.push({
+            code: 'V1_AUDIO_ASSET_MISMATCH',
+            severity: 'critical',
+            layer: 'L1_L2_integrity',
+            assetId,
+            message: `Invalid public audio asset path for "${assetId}"`,
+          });
+          continue;
+        }
+        const diskPath = join(projectDir, asset.publicPath);
+        if (!existsSync(diskPath)) {
+          assetsOk = false;
+          assetChecks[assetId] = { ok: false, reason: 'missing_file' };
+          diagnostics.push({
+            code: 'V1_AUDIO_ASSET_MISSING',
+            severity: 'critical',
+            layer: 'L1_L2_integrity',
+            assetId,
+            publicPath: asset.publicPath,
+            message: `Missing audio asset on disk: ${asset.publicPath}`,
+          });
+          continue;
+        }
+        const buf = readFileSync(diskPath);
+        const inspected = inspectAudioAsset(publicDir, asset.source);
+        if (inspected.issue) {
+          assetsOk = false;
+          assetChecks[assetId] = { ok: false, reason: inspected.issue };
+          diagnostics.push({
+            code: 'V1_AUDIO_ASSET_PROBE_FAILED',
+            severity: 'critical',
+            layer: 'L1_L2_integrity',
+            assetId,
+            issue: inspected.issue,
+            message: `inspectAudioAsset failed for "${assetId}" (${asset.source}): ${inspected.issue}`,
+          });
+          continue;
+        }
+        const shaOk = inspected.sha256 === asset.sha256 && digest(buf) === asset.sha256;
+        const durOk = inspected.ticks === asset.ticks && inspected.time_base === asset.time_base;
+        if (!shaOk || !durOk) {
+          assetsOk = false;
+          assetChecks[assetId] = { ok: false, shaOk, durOk, inspected };
+          diagnostics.push({
+            code: 'V1_AUDIO_ASSET_MISMATCH',
+            severity: 'critical',
+            layer: 'L1_L2_integrity',
+            assetId,
+            shaOk,
+            durOk,
+            message: `Audio asset "${assetId}" on disk disagrees with frozen audioManifest`,
+          });
+          continue;
+        }
+        sourceBuffers[asset.publicPath] = buf;
+        sourceBuffers[asset.source] = buf;
+        sourceBuffers[assetId] = buf;
+        assetChecks[assetId] = { ok: true, sha256: asset.sha256, ticks: asset.ticks, time_base: asset.time_base };
+      }
+    }
+
+    // Verify materialized aud_* events match audioManifest identically
+    let anchorsOk = false;
+    if (audioManifest && direction.rigPlan) {
+      try {
+        const expectedAnchors = expectedAudioAnchorEvents(audioManifest);
+        const expectedMap = new Map(expectedAnchors.map(a => [a.id, a.at]));
+        const actualAnchors = (direction.rigPlan.events ?? []).filter(
+          ev => typeof ev?.id === 'string' && ev.id.startsWith(AUDIO_EVENT_PREFIX)
+        );
+        anchorsOk =
+          actualAnchors.length === expectedAnchors.length &&
+          actualAnchors.every(ev => expectedMap.has(ev.id) && ev.at === expectedMap.get(ev.id));
+        if (!anchorsOk) {
+          diagnostics.push({
+            code: 'V1_AUDIO_ANCHOR_MISMATCH',
+            severity: 'critical',
+            layer: 'L2_relation',
+            message: 'Materialized aud_* events in rigPlan.events do not match audioManifest narrationSchedule',
+          });
+        }
+      } catch (err) {
+        diagnostics.push({
+          code: 'V1_AUDIO_ANCHOR_MISMATCH',
+          severity: 'critical',
+          layer: 'L2_relation',
+          sourceCode: err.code ?? null,
+          message: err.message,
+        });
+      }
+    }
+
+    // Validate audioPlan (static anti-fake-event enforcement)
+    let planValid = false;
+    if (audioManifest && audioPlan && direction.storyboard && direction.rigPlan) {
+      try {
+        validateAudioPlan(direction.storyboard, direction.rigPlan, audioPlan, audioManifest);
+        planValid = true;
+      } catch (err) {
+        diagnostics.push({
+          code: 'V1_AUDIO_PLAN_INVALID',
+          severity: 'critical',
+          layer: 'L2_audio',
+          sourceCode: err.code ?? null,
+          detail: err.detail ?? null,
+          message: err.message,
+        });
+      }
+    }
+
+    // Independently compile audioPlan and verify receipt + mixdown
+    let compiledAudio = null;
+    let mixCheck = { ok: false, mode: null, maxAbsLsb: null, diffRatio: null };
+    let mixAssetProbe = null;
+    if (mixSource && safeAssetPath(mixSource)) {
+      mixAssetProbe = inspectAudioAsset(publicDir, mixSource);
+      if (mixAssetProbe.issue) {
+        diagnostics.push({
+          code: 'V1_AUDIO_MIX_PROBE_FAILED',
+          severity: 'critical',
+          layer: 'L2_audio',
+          issue: mixAssetProbe.issue,
+          message: `inspectAudioAsset failed for mix "${mixSource}": ${mixAssetProbe.issue}`,
+        });
+      }
+    }
+
+    if (compiled && audioPlan && audioManifest && direction.storyboard) {
+      try {
+        compiledAudio = compileAudioPlan(compiled, audioPlan, audioManifest, direction.storyboard.beats);
+        if (compiledAudioReceipt) {
+          const evMatch =
+            JSON.stringify(compiledAudio.events) === JSON.stringify(compiledAudioReceipt.events ?? null);
+          const clipsMatch =
+            Array.isArray(compiledAudioReceipt.clips) &&
+            compiledAudioReceipt.clips.length === compiledAudio.clips.length &&
+            compiledAudio.clips.every((c, i) => {
+              const r = compiledAudioReceipt.clips[i];
+              return r && r.id === c.id && r.masterIn === c.masterIn && r.masterOut === c.masterOut;
+            });
+          if (!evMatch || !clipsMatch) {
+            diagnostics.push({
+              code: 'V1_COMPILED_AUDIO_MISMATCH',
+              severity: 'critical',
+              layer: 'L2_audio',
+              message: 'compiledAudioReceipt disagrees with independently recomputed compileAudioPlan()',
+            });
+          }
+        }
+      } catch (err) {
+        diagnostics.push({
+          code: 'V1_AUDIO_COMPILE_FAILED',
+          severity: 'critical',
+          layer: 'L2_audio',
+          sourceCode: err.code ?? null,
+          detail: err.detail ?? null,
+          message: err.message,
+        });
+      }
+    }
+
+    if (compiledAudio && assetsOk && mixDiskBuf) {
+      try {
+        const recomputedMix = mixAudioPlan(compiledAudio, audioManifest, sourceBuffers);
+        const diskSha = digest(mixDiskBuf);
+        if (recomputedMix.mixSha256 === diskSha) {
+          mixCheck = { ok: true, mode: 'exact_sha256', maxAbsLsb: 0, diffRatio: 0 };
+        } else if (compilerDrift) {
+          mixCheck = { ok: false, mode: 'compiler_drift', maxAbsLsb: null, diffRatio: null };
+          diagnostics.push({
+            code: 'V1_AUDIO_COMPILER_DRIFT',
+            severity: 'critical',
+            layer: 'L1_L2_integrity',
+            projectAudioCompilerHash: audioComputedHashes.audioCompiler,
+            repoAudioCompilerHash,
+            message:
+              'Embedded rig-audio.js hash differs from repo audio.mjs and recomputed mix SHA-256 differs from disk mix',
+          });
+        } else {
+          // Cross-Node/V8 floating-point tolerance fallback: max(|Δ|) <= 1 LSB AND diff ratio < 1e-4
+          const refPcm = decodeWavPcm16(recomputedMix.mixWav);
+          const diskPcm = decodeWavPcm16(mixDiskBuf);
+          const sameFmt =
+            refPcm.sampleRate === diskPcm.sampleRate &&
+            refPcm.channels === diskPcm.channels &&
+            refPcm.frames === diskPcm.frames;
+          if (!sameFmt) {
+            mixCheck = { ok: false, mode: 'format_mismatch', maxAbsLsb: null, diffRatio: 1 };
+            diagnostics.push({
+              code: 'V1_AUDIO_MIX_MISMATCH',
+              severity: 'critical',
+              layer: 'L2_audio',
+              message: 'On-disk mix WAV format or length differs from independently recomputed mixAudioPlan()',
+            });
+          } else {
+            let maxAbsLsb = 0;
+            let diffCount = 0;
+            const totalSamples = refPcm.frames * 2;
+            for (let i = 0; i < refPcm.frames; i++) {
+              const dl = Math.abs(Math.round(refPcm.left[i] * 32768) - Math.round(diskPcm.left[i] * 32768));
+              const dr = Math.abs(Math.round(refPcm.right[i] * 32768) - Math.round(diskPcm.right[i] * 32768));
+              if (dl > 0) diffCount++;
+              if (dr > 0) diffCount++;
+              if (dl > maxAbsLsb) maxAbsLsb = dl;
+              if (dr > maxAbsLsb) maxAbsLsb = dr;
+            }
+            const diffRatio = totalSamples > 0 ? diffCount / totalSamples : 0;
+            const lsbPass = maxAbsLsb <= 1 && diffRatio < 1e-4;
+            mixCheck = {
+              ok: lsbPass,
+              mode: lsbPass ? 'cross_v8_1lsb_tolerance' : 'tampered_or_divergent',
+              maxAbsLsb,
+              diffRatio: +diffRatio.toExponential(3),
+            };
+            if (!lsbPass) {
+              diagnostics.push({
+                code: 'V1_AUDIO_MIX_MISMATCH',
+                severity: 'critical',
+                layer: 'L2_audio',
+                maxAbsLsb,
+                diffRatio,
+                message: `On-disk mix WAV diverges from recomputed mix (maxAbsLsb=${maxAbsLsb}, diffRatio=${diffRatio.toExponential(3)})`,
+              });
+            }
+          }
+        }
+      } catch (err) {
+        diagnostics.push({
+          code: 'V1_AUDIO_MIX_FAILED',
+          severity: 'critical',
+          layer: 'L2_audio',
+          sourceCode: err.code ?? null,
+          message: err.message,
+        });
+      }
+    }
+
+    audioReport = {
+      active: true,
+      ok: diagnostics.length === audioDiagnosticsStart,
+      compilerDrift,
+      assetsOk,
+      assetChecks,
+      anchorsOk,
+      planValid,
+      mixSource,
+      mixPublicPath,
+      mixAssetProbe,
+      mixCheck,
+      compiledAudio,
+    };
+  }
+
   const ok = diagnostics.length === 0;
   return {
     ok,
@@ -616,6 +1202,8 @@ export function verifyV1Integrity(projectDir) {
     compiled,
     audit,
     compiledEventsCheck,
+    sceneFirewall,
+    audio: audioReport,
     direction,
     diagnostics,
   };
@@ -732,7 +1320,16 @@ export function isKeyVisibleInRig(key, snap) {
 // ============================================================================
 export async function verifyV1Dom(
   projectDir,
-  { frames = null, chromePath, direction = null, compiled = null, browser = null, session = null, extraFrames = [] } = {}
+  {
+    frames = null,
+    chromePath,
+    direction = null,
+    compiled = null,
+    browser = null,
+    session = null,
+    extraFrames = [],
+    scanAllAudioFrames = false,
+  } = {}
 ) {
   const dirData = direction ?? readJSON(join(projectDir, 'direction.json'));
   const comp = compiled ?? compileRig(dirData.rigPlan);
@@ -743,12 +1340,16 @@ export async function verifyV1Dom(
     : selectVerificationFrames(dirData, comp);
   const captureSet = [...new Set([...targetFrames, ...extraFrames])].sort((a, b) => a - b);
   const targetFrameSet = new Set(targetFrames);
+  const audioActive = hasStoryboardAudio(dirData.storyboard);
+  const mixSource = audioActive ? dirData.compiledAudioReceipt?.mixSource ?? null : null;
+  const mixSha256 = audioActive ? dirData.compiledAudioReceipt?.mixSha256 ?? dirData.hashes?.mixWav ?? null : null;
 
   let ownedSession = null;
   const activeSession = session ?? (ownedSession = await openProjectCaptureSession(projectDir, { chromePath, browser }));
 
   try {
     const capture = await activeSession.captureFrames(captureSet, {
+      audioClearance: scanAllAudioFrames ? { active: audioActive, mixSource } : null,
       inspectFrame: async (page, frame, meta) => {
         // Call UNMODIFIED scanBindings imported from scripts/relation-probe/binding/scan.mjs
         const bindings = await page.evaluate(scanBindings, declaredKeys);
@@ -899,11 +1500,113 @@ export async function verifyV1Dom(
       }
     }
 
+    // Unfiltered Chrome all-frame asset clearance + unmodified checkAudioClip verification
+    let audioClearanceReport = null;
+    if (scanAllAudioFrames) {
+      const audioFrames = capture.audioFrameSamples ?? [];
+      const rogueAssets = [];
+      const badMixMounts = [];
+      let collectorUnavailable = false;
+      for (const af of audioFrames) {
+        if (!af.available) {
+          collectorUnavailable = true;
+          break;
+        }
+        if (!audioActive) {
+          const mediaAssets = af.assets.filter(a => a.type === 'audio' || a.type === 'inline-audio' || a.type === 'video');
+          if (mediaAssets.length > 0) {
+            rogueAssets.push({ frame: af.frame, assets: mediaAssets });
+          }
+        } else {
+          const unexpected = af.assets.filter(a => !a.matchesMix);
+          if (unexpected.length > 0) {
+            rogueAssets.push({ frame: af.frame, assets: unexpected });
+          }
+          const matchedCount = af.assets.filter(a => a.matchesMix).length;
+          if (matchedCount !== 1) {
+            badMixMounts.push({ frame: af.frame, matchedCount });
+          }
+        }
+      }
+
+      if (collectorUnavailable) {
+        diagnostics.push({
+          code: 'V1_AUDIO_COLLECTOR_UNAVAILABLE',
+          severity: 'critical',
+          layer: 'L3_drawing',
+          message: 'window.remotion_collectAssets() unavailable during all-frame audio asset clearance',
+        });
+      }
+      if (rogueAssets.length > 0) {
+        diagnostics.push({
+          code: 'V1_AUDIO_ROGUE_ASSET',
+          severity: 'critical',
+          layer: 'L3_drawing',
+          count: rogueAssets.length,
+          examples: rogueAssets.slice(0, 5),
+          message: `Detected unexpected audio/inline-audio/video asset(s) on ${rogueAssets.length} frame(s)`,
+        });
+      }
+      if (badMixMounts.length > 0) {
+        diagnostics.push({
+          code: 'V1_AUDIO_MIX_MOUNT_INVALID',
+          severity: 'critical',
+          layer: 'L3_drawing',
+          count: badMixMounts.length,
+          examples: badMixMounts.slice(0, 5),
+          message: `Expected exactly 1 mix <Audio> asset on every frame; failed on ${badMixMounts.length} frame(s)`,
+        });
+      }
+
+      let audioClockViolation = null;
+      if (audioActive && !collectorUnavailable && mixSource && mixSha256) {
+        const projDesc = descriptor(readJSON(join(projectDir, 'project.json')));
+        const publicDir = projDesc.publicDir ? join(projectDir, projDesc.publicDir) : join(projectDir, 'public');
+        const state = {
+          clock: { fps: capture.clock.fps, frames: capture.clock.frames },
+          audioAssets: { [mixSource]: inspectAudioAsset(publicDir, mixSource) },
+          samples: audioFrames.map(af => ({ frame: af.frame, audio: af.mixAudio })),
+        };
+        audioClockViolation = checkAudioClip(
+          {
+            source: mixSource,
+            sha256: mixSha256,
+            master_in: 0,
+            master_out: capture.clock.frames,
+            src_in: 0,
+            src_out: capture.clock.frames,
+          },
+          state,
+          'rig-audio-mix'
+        );
+        if (audioClockViolation) {
+          diagnostics.push({
+            code: 'V1_AUDIO_CLOCK_VIOLATION',
+            severity: 'critical',
+            layer: 'L2_audio',
+            violation: audioClockViolation,
+            message: `checkAudioClip() rejected mounted mix track: ${audioClockViolation.check_id} (${audioClockViolation.reason ?? 'clock mismatch'})`,
+          });
+        }
+      }
+
+      audioClearanceReport = {
+        ok: !collectorUnavailable && rogueAssets.length === 0 && badMixMounts.length === 0 && !audioClockViolation,
+        audioActive,
+        scannedFrames: audioFrames.length,
+        expectedFrames: capture.clock.frames,
+        rogueAssetFrameCount: rogueAssets.length,
+        badMixMountFrameCount: badMixMounts.length,
+        audioClockViolation,
+      };
+    }
+
     const ok =
       capture.evidenceIssues.length === 0 &&
       nanIssues.length === 0 &&
       bindingFailures.length === 0 &&
-      offstageLeaks.length === 0;
+      offstageLeaks.length === 0 &&
+      (!audioClearanceReport || audioClearanceReport.ok);
 
     return {
       ok,
@@ -922,6 +1625,7 @@ export async function verifyV1Dom(
       },
       bindingFailures,
       offstageLeaks,
+      audioClearance: audioClearanceReport,
       samples,
       _allSamplesMap: allSamplesMap,
       diagnostics,
@@ -1617,11 +2321,665 @@ export async function verifyV1Counterfactual(
 }
 
 // ============================================================================
+// V1.3b: Node All-Dynamic-Realizer Audiovisual Counterfactual Probe
+// ============================================================================
+function refBaseEvent(bound) {
+  if (typeof bound !== 'string') return null;
+  const plus = bound.indexOf('+');
+  return plus > 0 ? bound.slice(0, plus) : bound;
+}
+
+export function verifyV1AudioCounterfactual(direction, compiled = null) {
+  if (!hasStoryboardAudio(direction?.storyboard)) {
+    return { ok: true, status: 'skipped', reason: 'no_storyboard_audio', probes: [], diagnostics: [] };
+  }
+  const rigPlan = direction.rigPlan;
+  const audioPlan = direction.audioPlan;
+  const audioManifest = direction.audioManifest;
+  const beats = direction.storyboard?.beats ?? [];
+  const baseCompiled = compiled ?? compileRig(rigPlan);
+  const baseAudio = compileAudioPlan(baseCompiled, audioPlan, audioManifest, beats);
+  const baseClipById = new Map(baseAudio.clips.map(c => [c.id, c]));
+
+  const eventCues = (direction.storyboard.audio?.cues ?? []).filter(c => Boolean(c.event));
+  if (!eventCues.length) {
+    return { ok: true, status: 'unverified', reason: 'no_event_bound_cues', probes: [], diagnostics: [] };
+  }
+
+  // Build ordered entity list prioritizing entities involved in contact/release events & upstream graph
+  const priorityEntities = new Set();
+  for (const ev of rigPlan.events ?? []) {
+    if (ev.on_contact) {
+      const ea = refEntity(ev.on_contact.a);
+      const eb = refEntity(ev.on_contact.b);
+      if (ea) priorityEntities.add(ea);
+      if (eb) priorityEntities.add(eb);
+    }
+    if (ev.on_release) {
+      const ea = refEntity(ev.on_release.a);
+      const eb = refEntity(ev.on_release.b);
+      if (ea) priorityEntities.add(ea);
+      if (eb) priorityEntities.add(eb);
+    }
+  }
+  const { outgoing } = collectRigDependencyGraph(rigPlan);
+  for (const k of outgoing.keys()) priorityEntities.add(k);
+  const allEntityIds = [
+    ...priorityEntities,
+    ...(rigPlan.entities ?? []).map(e => e.id).filter(id => !priorityEntities.has(id)),
+  ];
+  const entitySpecById = new Map((rigPlan.entities ?? []).map(e => [e.id, e]));
+  const driverById = new Map((rigPlan.drivers ?? []).map(d => [d.id, d]));
+  const relationById = new Map((rigPlan.relations ?? []).map(r => [r.id, r]));
+
+  const probes = [];
+  const diagnostics = [];
+
+  for (const cue of eventCues) {
+    const matchedClips = baseAudio.clips.filter(c => c.bus === 'sfx' && c.cueId === cue.id);
+    if (!matchedClips.length) {
+      probes.push({ cueId: cue.id, l1Event: cue.event, status: 'unverified', reason: 'missing_clip' });
+      continue;
+    }
+    const realizers = findRealizersForL1Event(rigPlan, cue.event);
+    const dynamicEventSet = new Set(realizers.dynamicRigEvents);
+    for (const dId of realizers.dynamicDrivers) {
+      const d = driverById.get(dId);
+      if (!d) continue;
+      for (const r of [refBaseEvent(d.startEvent), refBaseEvent(d.stopEvent), ...(Array.isArray(d.when) ? d.when.map(refBaseEvent) : [])]) {
+        if (r && Number.isInteger(baseCompiled.events[r])) dynamicEventSet.add(r);
+      }
+    }
+    for (const rId of realizers.dynamicRelations) {
+      const rel = relationById.get(rId);
+      if (!rel || !Array.isArray(rel.when)) continue;
+      for (const r of rel.when.map(refBaseEvent)) {
+        if (r && Number.isInteger(baseCompiled.events[r])) dynamicEventSet.add(r);
+      }
+    }
+    const dynamicEvents = [...dynamicEventSet];
+    if (!dynamicEvents.length) {
+      probes.push({ cueId: cue.id, l1Event: cue.event, status: 'unverified', reason: 'no_dynamic_realizer' });
+      continue;
+    }
+
+    let foundProbe = null;
+    const deltas = [24, -24, 48, -48, 80, -80, 120, -120];
+    outer: for (const entityId of allEntityIds) {
+      const spec = entitySpecById.get(entityId);
+      if (!spec) continue;
+      const props = ['x', 'y'];
+      if (!spec.point && spec.rest?.w > 0) props.push('w');
+      if (!spec.point && spec.rest?.h > 0) props.push('h');
+
+      const scopes = [
+        null,
+        ...(rigPlan.drivers ?? [])
+          .filter(d => (d.kind ?? 'keyframes') === 'keyframes' && !d.relative && d.target?.startsWith(`${entityId}.`))
+          .map(d => d.id),
+      ];
+
+      for (const prop of props) {
+        for (const scopeId of scopes) {
+          if (scopeId && driverById.get(scopeId)?.target !== `${entityId}.${prop}`) continue;
+          for (const delta of deltas) {
+            const perturbedRigPlan = cloneAndPerturbRigPlan(rigPlan, entityId, prop, delta, scopeId);
+            if (!perturbedRigPlan) continue;
+            let pertCompiled;
+            try {
+              pertCompiled = compileRig(perturbedRigPlan);
+            } catch {
+              continue;
+            }
+            // Check ALL dynamic realizers of this L1 event
+            const shiftedRealizer = dynamicEvents.find(
+              evId =>
+                Number.isInteger(baseCompiled.events[evId]) &&
+                Number.isInteger(pertCompiled.events[evId]) &&
+                pertCompiled.events[evId] !== baseCompiled.events[evId]
+            );
+            if (!shiftedRealizer) continue;
+
+            const deltaF = pertCompiled.events[shiftedRealizer] - baseCompiled.events[shiftedRealizer];
+            let pertAudio;
+            try {
+              pertAudio = compileAudioPlan(pertCompiled, audioPlan, audioManifest, beats);
+            } catch (err) {
+              foundProbe = {
+                cueId: cue.id,
+                l1Event: cue.event,
+                dynamicRealizer: shiftedRealizer,
+                rootEntity: entityId,
+                prop,
+                delta,
+                scope: scopeId ? `driver:${scopeId}` : 'global',
+                eventDelta: deltaF,
+                status: 'fail',
+                error: err.message,
+              };
+              diagnostics.push({
+                code: 'V1_AUDIO_COUNTERFACTUAL_DECOUPLED',
+                severity: 'critical',
+                layer: 'L2_audio',
+                cueId: cue.id,
+                l1Event: cue.event,
+                message: `Audio plan failed to compile under perturbed ${entityId}.${prop} (${delta}): ${err.message}`,
+              });
+              break outer;
+            }
+
+            const pertClipById = new Map(pertAudio.clips.map(c => [c.id, c]));
+            let cueOk = true;
+            const clipResults = [];
+            for (const baseClip of matchedClips) {
+              const pertClip = pertClipById.get(baseClip.id);
+              const audioDelta = pertClip ? pertClip.masterIn - baseClip.masterIn : null;
+              const matchedShift = audioDelta === deltaF;
+              clipResults.push({
+                clipId: baseClip.id,
+                baseAudioFrame: baseClip.masterIn,
+                perturbedAudioFrame: pertClip?.masterIn ?? null,
+                audioDelta,
+                expectedDelta: deltaF,
+                ok: matchedShift,
+              });
+              if (!matchedShift) {
+                cueOk = false;
+                diagnostics.push({
+                  code: 'V1_AUDIO_COUNTERFACTUAL_DECOUPLED',
+                  severity: 'critical',
+                  layer: 'L2_audio',
+                  cueId: cue.id,
+                  l1Event: cue.event,
+                  dynamicRealizer: shiftedRealizer,
+                  rootEntity: entityId,
+                  prop,
+                  delta,
+                  eventDelta: deltaF,
+                  audioDelta,
+                  message:
+                    `Audiovisual causality broken for cue "${cue.id}" (L1 event "${cue.event}"): ` +
+                    `dynamic realizer "${shiftedRealizer}" shifted by ${deltaF >= 0 ? '+' : ''}${deltaF}f under ${entityId}.${prop} (${delta}), ` +
+                    `but audio clip "${baseClip.id}" shifted by ${audioDelta}f`,
+                });
+              }
+            }
+
+            // Control check: narration (aud_*), BGM, and static beat-bound SFX must remain at 0 drift
+            let controlsChecked = 0;
+            for (const baseCtrl of baseAudio.clips) {
+              const isControl =
+                baseCtrl.bus === 'narration' ||
+                baseCtrl.bus === 'bgm' ||
+                (baseCtrl.bus === 'sfx' && !baseCtrl.l1Event);
+              if (!isControl) continue;
+              controlsChecked++;
+              const pertCtrl = pertClipById.get(baseCtrl.id);
+              const drift = pertCtrl ? pertCtrl.masterIn - baseCtrl.masterIn : null;
+              if (drift !== 0) {
+                cueOk = false;
+                diagnostics.push({
+                  code: 'V1_AUDIO_COUNTERFACTUAL_CONTROL_DRIFT',
+                  severity: 'major',
+                  layer: 'L2_audio',
+                  cueId: cue.id,
+                  controlClipId: baseCtrl.id,
+                  drift,
+                  message: `Control audio clip "${baseCtrl.id}" drifted by ${drift}f under perturbation of ${entityId}.${prop}`,
+                });
+              }
+            }
+
+            foundProbe = {
+              cueId: cue.id,
+              l1Event: cue.event,
+              dynamicRealizer: shiftedRealizer,
+              rootEntity: entityId,
+              prop,
+              delta,
+              scope: scopeId ? `driver:${scopeId}` : 'global',
+              baseEventFrame: baseCompiled.events[shiftedRealizer],
+              perturbedEventFrame: pertCompiled.events[shiftedRealizer],
+              eventDelta: deltaF,
+              clips: clipResults,
+              controlsChecked,
+              status: cueOk ? 'pass' : 'fail',
+            };
+            break outer;
+          }
+        }
+      }
+    }
+
+    if (foundProbe) probes.push(foundProbe);
+    else probes.push({ cueId: cue.id, l1Event: cue.event, status: 'unverified', reason: 'no_shift_perturbation_found' });
+  }
+
+  const ok = diagnostics.length === 0;
+  const anyPass = probes.some(p => p.status === 'pass');
+  return {
+    ok,
+    status: !ok ? 'fail' : anyPass ? 'pass' : 'unverified',
+    probes,
+    diagnostics,
+  };
+}
+
+// ============================================================================
+// V1-B: Final Delivered MP4 / WAV Per-Channel Stereo Verification
+// ============================================================================
+function pearsonCorrWindow(ref, act, lag, start, len) {
+  let sumR = 0, sumA = 0;
+  for (let i = 0; i < len; i++) {
+    sumR += ref[start + i];
+    sumA += act[start + i + lag];
+  }
+  const meanR = sumR / len;
+  const meanA = sumA / len;
+  let num = 0, denR = 0, denA = 0;
+  for (let i = 0; i < len; i++) {
+    const dr = ref[start + i] - meanR;
+    const da = act[start + i + lag] - meanA;
+    num += dr * da;
+    denR += dr * dr;
+    denA += da * da;
+  }
+  if (denR <= 1e-18 && denA <= 1e-18) return 1.0;
+  if (denR <= 1e-18 || denA <= 1e-18) return 0.0;
+  return num / Math.sqrt(denR * denA);
+}
+
+function compareStereoChannel(ref, act, sampleRate) {
+  const nRef = ref.length;
+  const nAct = act.length;
+  const maxLag = Math.min(Math.round(0.050 * sampleRate), Math.floor(Math.min(nRef, nAct) / 4)); // +-50ms
+
+  // Coarse search (step 16 samples) + exact fine search around best coarse AND around lag=0
+  const evalLag = lag => {
+    const start = Math.max(0, -lag);
+    const end = Math.min(nRef, nAct - lag);
+    const len = end - start;
+    if (len < Math.min(480, Math.floor(nRef / 2))) return -2;
+    // Fast dot-product normalized score on strided or full window
+    let dot = 0, eR = 0, eA = 0;
+    for (let i = start; i < end; i++) {
+      const r = ref[i];
+      const a = act[i + lag];
+      dot += r * a;
+      eR += r * r;
+      eA += a * a;
+    }
+    if (eR <= 1e-18 && eA <= 1e-18) return 1;
+    if (eR <= 1e-18 || eA <= 1e-18) return 0;
+    return dot / Math.sqrt(eR * eA);
+  };
+
+  let bestCoarseLag = 0;
+  let bestCoarseScore = -2;
+  for (let lag = -maxLag; lag <= maxLag; lag += 16) {
+    const s = evalLag(lag);
+    if (s > bestCoarseScore) {
+      bestCoarseScore = s;
+      bestCoarseLag = lag;
+    }
+  }
+
+  const fineSet = new Set();
+  for (let lag = Math.max(-maxLag, bestCoarseLag - 48); lag <= Math.min(maxLag, bestCoarseLag + 48); lag++) fineSet.add(lag);
+  for (let lag = Math.max(-maxLag, -48); lag <= Math.min(maxLag, 48); lag++) fineSet.add(lag);
+
+  let bestLag = 0;
+  let bestScore = -2;
+  for (const lag of fineSet) {
+    const s = evalLag(lag);
+    if (s > bestScore || (s === bestScore && Math.abs(lag) < Math.abs(bestLag))) {
+      bestScore = s;
+      bestLag = lag;
+    }
+  }
+
+  const start = Math.max(0, -bestLag);
+  const end = Math.min(nRef, nAct - bestLag);
+  const len = Math.max(1, end - start);
+  const waveformCorr = pearsonCorrWindow(ref, act, bestLag, start, len);
+
+  // Residual SNR
+  let sigSq = 0;
+  let errSq = 0;
+  for (let i = 0; i < len; i++) {
+    const r = ref[start + i];
+    const e = act[start + i + bestLag] - r;
+    sigSq += r * r;
+    errSq += e * e;
+  }
+  const waveformSnrDb =
+    sigSq <= 1e-18
+      ? (errSq <= 1e-18 ? 120 : -120)
+      : errSq <= 1e-18
+        ? 120
+        : +(10 * Math.log10(sigSq / errSq)).toFixed(2);
+
+  // 5ms RMS envelope correlation
+  const block = Math.round(0.005 * sampleRate); // 240 samples
+  const blocks = Math.floor(len / block);
+  let envCorr = waveformCorr;
+  if (blocks >= 4) {
+    const envR = new Float64Array(blocks);
+    const envA = new Float64Array(blocks);
+    for (let b = 0; b < blocks; b++) {
+      let sr = 0, sa = 0;
+      const base = start + b * block;
+      for (let j = 0; j < block; j++) {
+        const rv = ref[base + j];
+        const av = act[base + j + bestLag];
+        sr += rv * rv;
+        sa += av * av;
+      }
+      envR[b] = Math.sqrt(sr / block);
+      envA[b] = Math.sqrt(sa / block);
+    }
+    envCorr = pearsonCorrWindow(envR, envA, 0, 0, blocks);
+  }
+
+  return {
+    sampleLag: bestLag,
+    lagMs: +((bestLag / sampleRate) * 1000).toFixed(4),
+    waveformCorr: +waveformCorr.toFixed(6),
+    envCorr: +envCorr.toFixed(6),
+    waveformSnrDb,
+  };
+}
+
+function countClippedRuns(channelFloat) {
+  let runs = 0;
+  let cur = 0;
+  for (let i = 0; i < channelFloat.length; i++) {
+    const s16 = Math.abs(Math.round(channelFloat[i] * 32768));
+    if (s16 >= 32766) {
+      cur++;
+      if (cur === 3) runs++;
+    } else {
+      cur = 0;
+    }
+  }
+  return runs;
+}
+
+function rmsDbfs(arr) {
+  if (!arr.length) return -120;
+  let sq = 0;
+  for (let i = 0; i < arr.length; i++) sq += arr[i] * arr[i];
+  const r = Math.sqrt(sq / arr.length);
+  return r <= 1e-9 ? -120 : +(20 * Math.log10(r)).toFixed(2);
+}
+
+export async function verifyV1RenderedAudio(projectDir, mediaPath, options = {}) {
+  const direction = options.direction ?? readJSON(join(projectDir, 'direction.json'));
+  const audioActive = hasStoryboardAudio(direction?.storyboard);
+  const absMedia = resolve(mediaPath);
+  const diagnostics = [];
+  const warnings = [];
+
+  if (!existsSync(absMedia)) {
+    diagnostics.push({
+      code: 'V1B_MEDIA_MISSING',
+      severity: 'critical',
+      layer: 'L2_audio',
+      message: `Rendered media file not found: ${absMedia}`,
+    });
+    return { ok: false, verdict: 'fail', audioActive, diagnostics, warnings };
+  }
+
+  const probe = probeMedia(absMedia);
+  const streams = Array.isArray(probe?.streams) ? probe.streams : [];
+  const hasVideo = streams.some(s => s.codec_type === 'video' && !s.disposition?.attached_pic);
+  const hasAudio = streams.some(s => s.codec_type === 'audio');
+  const formatNames = String(probe?.format?.format_name ?? '').split(',');
+  const isWavOnly = options.mode === 'wav' || (!hasVideo && formatNames.includes('wav'));
+
+  let mediaCheck = null;
+  if (!isWavOnly) {
+    const taskForMedia = {
+      delivery: {
+        ...direction.brief.delivery,
+        audio_required: audioActive || Boolean(direction.brief.delivery?.audio_required),
+      },
+    };
+    mediaCheck = checkMedia(taskForMedia, probe, { checkAudioDuration: audioActive });
+    if (mediaCheck.verdict !== 'pass') {
+      diagnostics.push({
+        code: 'V1B_MEDIA_CONTRACT_FAILED',
+        severity: 'critical',
+        layer: 'L2_audio',
+        mediaCheck,
+        message: `Final media metadata / A-V duration check failed (${mediaCheck.diagnostics.map(d => d.field).join(', ')})`,
+      });
+    }
+  }
+
+  if (!audioActive) {
+    const ok = diagnostics.length === 0;
+    return { ok, verdict: ok ? 'pass' : 'fail', audioActive: false, mode: isWavOnly ? 'wav' : 'mp4', mediaCheck, diagnostics, warnings };
+  }
+
+  if (!hasAudio) {
+    diagnostics.push({
+      code: 'V1B_AUDIO_STREAM_MISSING',
+      severity: 'critical',
+      layer: 'L2_audio',
+      message: 'Delivered media file contains no audio stream',
+    });
+    return { ok: false, verdict: 'fail', audioActive: true, mode: isWavOnly ? 'wav' : 'mp4', mediaCheck, diagnostics, warnings };
+  }
+
+  const mixPublicPath = direction.compiledAudioReceipt?.mixPublicPath;
+  const mixDiskPath = mixPublicPath ? join(projectDir, mixPublicPath) : null;
+  if (!mixDiskPath || !existsSync(mixDiskPath)) {
+    diagnostics.push({
+      code: 'V1B_REF_MIX_MISSING',
+      severity: 'critical',
+      layer: 'L2_audio',
+      message: `Ground-truth mix WAV not found in project: ${mixPublicPath}`,
+    });
+    return { ok: false, verdict: 'fail', audioActive: true, mode: isWavOnly ? 'wav' : 'mp4', mediaCheck, diagnostics, warnings };
+  }
+
+  const tmp = await mkdtemp(join(tmpdir(), 'c2v-v1b-'));
+  try {
+    const decodedWav = join(tmp, 'decoded.wav');
+    execFf(
+      'ffmpeg',
+      [
+        '-y',
+        '-nostdin',
+        '-v',
+        'error',
+        '-i',
+        absMedia,
+        '-map',
+        '0:a:0',
+        '-ac',
+        '2',
+        '-ar',
+        String(CANONICAL_SAMPLE_RATE),
+        '-c:a',
+        'pcm_s16le',
+        '-f',
+        'wav',
+        decodedWav,
+      ],
+      { timeout: 30000 }
+    );
+
+    const refPcm = decodeWavPcm16(readFileSync(mixDiskPath));
+    const actPcm = decodeWavPcm16(readFileSync(decodedWav));
+
+    const left = compareStereoChannel(refPcm.left, actPcm.left, CANONICAL_SAMPLE_RATE);
+    const right = compareStereoChannel(refPcm.right, actPcm.right, CANONICAL_SAMPLE_RATE);
+
+    // Threshold enforcement per channel (L and R independently!)
+    for (const [chName, m] of [['left', left], ['right', right]]) {
+      if (isWavOnly) {
+        if (Math.abs(m.sampleLag) > 2) {
+          diagnostics.push({
+            code: 'V1B_AUDIO_LAG_EXCEEDED',
+            severity: 'critical',
+            layer: 'L2_audio',
+            channel: chName,
+            sampleLag: m.sampleLag,
+            message: `WAV ${chName} channel lag ${m.sampleLag} samples exceeds +-2 samples`,
+          });
+        }
+        if (m.waveformCorr < 0.9999 || m.envCorr < 0.9999) {
+          diagnostics.push({
+            code: 'V1B_AUDIO_CORR_FAILED',
+            severity: 'critical',
+            layer: 'L2_audio',
+            channel: chName,
+            waveformCorr: m.waveformCorr,
+            envCorr: m.envCorr,
+            message: `WAV ${chName} channel correlation below 0.9999 (waveform=${m.waveformCorr}, env=${m.envCorr})`,
+          });
+        }
+        if (m.waveformSnrDb < 60) {
+          diagnostics.push({
+            code: 'V1B_AUDIO_SNR_FAILED',
+            severity: 'critical',
+            layer: 'L2_audio',
+            channel: chName,
+            waveformSnrDb: m.waveformSnrDb,
+            message: `WAV ${chName} channel SNR ${m.waveformSnrDb} dB < 60 dB`,
+          });
+        }
+      } else {
+        if (Math.abs(m.lagMs) > 2.0) {
+          diagnostics.push({
+            code: 'V1B_AUDIO_LAG_EXCEEDED',
+            severity: 'critical',
+            layer: 'L2_audio',
+            channel: chName,
+            lagMs: m.lagMs,
+            message: `MP4 ${chName} channel lag ${m.lagMs} ms exceeds +-2.0 ms`,
+          });
+        }
+        if (m.waveformCorr < 0.995 || m.envCorr < 0.99) {
+          diagnostics.push({
+            code: 'V1B_AUDIO_CORR_FAILED',
+            severity: 'critical',
+            layer: 'L2_audio',
+            channel: chName,
+            waveformCorr: m.waveformCorr,
+            envCorr: m.envCorr,
+            message: `MP4 ${chName} channel correlation below gate (waveform=${m.waveformCorr} < 0.995 or env=${m.envCorr} < 0.99)`,
+          });
+        }
+        if (m.waveformSnrDb < 20) {
+          diagnostics.push({
+            code: 'V1B_AUDIO_SNR_FAILED',
+            severity: 'critical',
+            layer: 'L2_audio',
+            channel: chName,
+            waveformSnrDb: m.waveformSnrDb,
+            message: `MP4 ${chName} channel SNR ${m.waveformSnrDb} dB < 20 dB`,
+          });
+        } else if (m.waveformSnrDb < 25) {
+          warnings.push({
+            code: 'V1B_AUDIO_LOW_SNR_WARN',
+            severity: 'warning',
+            channel: chName,
+            waveformSnrDb: m.waveformSnrDb,
+            message: `MP4 ${chName} channel SNR ${m.waveformSnrDb} dB is between 20 and 25 dB (likely broadband noise/transients)`,
+          });
+        }
+      }
+    }
+
+    // Native 48kHz stereo health checks (non-silence, zero clipping, smooth head/tail edge)
+    const rmsDbfsL = rmsDbfs(actPcm.left);
+    const rmsDbfsR = rmsDbfs(actPcm.right);
+    if (Math.max(rmsDbfsL, rmsDbfsR) < -60) {
+      diagnostics.push({
+        code: 'V1B_AUDIO_SILENT',
+        severity: 'critical',
+        layer: 'L2_audio',
+        rmsDbfsL,
+        rmsDbfsR,
+        message: `Rendered audio is effectively silent (L=${rmsDbfsL} dBFS, R=${rmsDbfsR} dBFS < -60 dBFS)`,
+      });
+    }
+
+    const clippedRunsL = countClippedRuns(actPcm.left);
+    const clippedRunsR = countClippedRuns(actPcm.right);
+    if (clippedRunsL > 0 || clippedRunsR > 0) {
+      diagnostics.push({
+        code: 'V1B_AUDIO_CLIPPING',
+        severity: 'critical',
+        layer: 'L2_audio',
+        clippedRunsL,
+        clippedRunsR,
+        message: `Detected 48kHz stereo clipping (>=3 consecutive samples >=32766): L=${clippedRunsL}, R=${clippedRunsR}`,
+      });
+    }
+
+    const edgeN = Math.min(8, actPcm.frames);
+    let headEdgePeak = 0;
+    let tailEdgePeak = 0;
+    for (let i = 0; i < edgeN; i++) {
+      headEdgePeak = Math.max(headEdgePeak, Math.abs(actPcm.left[i]), Math.abs(actPcm.right[i]));
+      const ti = actPcm.frames - 1 - i;
+      tailEdgePeak = Math.max(tailEdgePeak, Math.abs(actPcm.left[ti]), Math.abs(actPcm.right[ti]));
+    }
+    if (headEdgePeak > 0.15 || tailEdgePeak > 0.15) {
+      diagnostics.push({
+        code: 'V1B_AUDIO_EDGE_POP',
+        severity: 'major',
+        layer: 'L2_audio',
+        headEdgePeak: +headEdgePeak.toFixed(4),
+        tailEdgePeak: +tailEdgePeak.toFixed(4),
+        message: `Hard audio edge detected (headEdgePeak=${headEdgePeak.toFixed(3)}, tailEdgePeak=${tailEdgePeak.toFixed(3)} > 0.15)`,
+      });
+    }
+
+    const ok = diagnostics.length === 0;
+    return {
+      ok,
+      verdict: ok ? 'pass' : 'fail',
+      audioActive: true,
+      mode: isWavOnly ? 'wav' : 'mp4',
+      mediaCheck,
+      channels: { left, right },
+      health: {
+        rmsDbfsL,
+        rmsDbfsR,
+        clippedRunsL,
+        clippedRunsR,
+        headEdgePeak: +headEdgePeak.toFixed(4),
+        tailEdgePeak: +tailEdgePeak.toFixed(4),
+        refSamples: refPcm.frames,
+        decodedSamples: actPcm.frames,
+      },
+      warnings,
+      diagnostics,
+    };
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+}
+
+// ============================================================================
 // Unified V1 Orchestrator
 // ============================================================================
 export async function runV1Verification(
   projectDir,
-  { frames = null, maxFrames = 16, maxProbes = 3, probes = null, chromePath, stopOnIntegrityFailure = true } = {}
+  {
+    frames = null,
+    maxFrames = 16,
+    maxProbes = 3,
+    probes = null,
+    chromePath,
+    stopOnIntegrityFailure = true,
+    scanAllAudioFrames = true,
+  } = {}
 ) {
   const integrity = verifyV1Integrity(projectDir);
   if (!integrity.ok && (stopOnIntegrityFailure || !integrity.compiled || !integrity.direction)) {
@@ -1632,6 +2990,7 @@ export async function runV1Verification(
       integrity,
       dom: null,
       counterfactual: null,
+      audioCounterfactual: null,
       diagnostics: [...integrity.diagnostics],
     };
   }
@@ -1661,6 +3020,7 @@ export async function runV1Verification(
       direction: integrity.direction,
       compiled: integrity.compiled,
       browser: sharedBrowser,
+      scanAllAudioFrames,
     });
 
     const counterfactual = await verifyV1Counterfactual(projectDir, {
@@ -1673,10 +3033,17 @@ export async function runV1Verification(
       browser: sharedBrowser,
     });
 
+    const audioCounterfactual = verifyV1AudioCounterfactual(integrity.direction, integrity.compiled);
+
     // Clean internal helper map from returned dom object
     const { _allSamplesMap, ...cleanDom } = dom;
-    const diagnostics = [...integrity.diagnostics, ...cleanDom.diagnostics, ...counterfactual.diagnostics];
-    const ok = integrity.ok && cleanDom.ok && counterfactual.ok;
+    const diagnostics = [
+      ...integrity.diagnostics,
+      ...cleanDom.diagnostics,
+      ...counterfactual.diagnostics,
+      ...audioCounterfactual.diagnostics,
+    ];
+    const ok = integrity.ok && cleanDom.ok && counterfactual.ok && audioCounterfactual.ok;
 
     return {
       ok,
@@ -1685,6 +3052,7 @@ export async function runV1Verification(
       integrity,
       dom: cleanDom,
       counterfactual,
+      audioCounterfactual,
       diagnostics,
     };
   } finally {

@@ -1,4 +1,3 @@
-import {execFileSync} from 'node:child_process';
 import {readFileSync,accessSync,mkdtempSync,rmSync} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -11,6 +10,7 @@ import {checkScene,witnessOnly} from './check.mjs';
 import {checkMedia,probeMedia} from './media.mjs';
 import {observeAnchors} from './audio-anchor.mjs';
 import {observePixels} from './pixel-check.mjs';
+import {execFf} from './ffbin.mjs';
 const require=createRequire(import.meta.url);
 export const normalText=s=>s.normalize('NFKC').trim().replace(/\s+/g,' ').toLocaleLowerCase('en');
 export function readVerdict(expected,text,confidence,minConfidence){
@@ -28,7 +28,7 @@ export function validateChecks(checks,c){
 }
 function crop(file,s,video){const [x,y,w,h]=s.roi;
   const vf=(video?'select=eq(n\\,'+s.frame+'),':'')+'crop='+[w,h,x,y].join(':')+',scale=iw*3:ih*3:flags=lanczos,format=gray';
-  return execFileSync(process.env.C2V_FFMPEG||'ffmpeg',['-v','error','-nostdin','-threads','1','-i',file,'-vf',vf,'-frames:v','1','-threads:v','1','-f','image2pipe','-vcodec','png','pipe:1'],{timeout:20000,maxBuffer:8*1024*1024});
+  return execFf('ffmpeg',['-v','error','-nostdin','-threads','1','-i',file,'-vf',vf,'-frames:v','1','-threads:v','1','-f','image2pipe','-vcodec','png','pipe:1'],{timeout:20000,maxBuffer:8*1024*1024});
 }
 export async function recognize(inputs){
   if(!inputs.length)return {verdict:'pass',observations:[]};

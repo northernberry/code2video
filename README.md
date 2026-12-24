@@ -1,6 +1,6 @@
 # Code2Video
 
-**Three-Layer Decoupled Generation (L1 / L2 / L3) + Three-Layer Whitebox & Blind Verification (V1 / V2 / V3)** for controllable, causally editable 2D programmatic vector animation built on React, SVG, and Remotion.
+**Three-Layer Decoupled Generation (L1 / L2 / L3) + Bidirectional Causal Audio Binding + Three-Layer Whitebox & Blind Verification (V1 / V2 / V3)** for controllable, causally editable 2D programmatic vector animation built on React, SVG, and Remotion.
 
 Read the full Chinese method overview in [docs/method-overview.md](docs/method-overview.md).
 
@@ -56,14 +56,15 @@ User Prompt / Brief
 
 | Path | Responsibility |
 | --- | --- |
-| `generation/rig/storyboard.mjs` & `director-prompt.md` | **L1** Director Storyboard schema, mechanical gates (`@id` staging firewall, `lookSheet`, `relaxedHandoffs` audit), dual L2/L3 projections, and formal `rigPlanRequest` / `sceneRequest` builders |
+| `generation/rig/storyboard.mjs` & `director-prompt.md` | **L1** Director Storyboard schema (including optional pure-semantic `audio` cues & per-beat `narration`), mechanical gates (`@id` staging firewall, `lookSheet`, `relaxedHandoffs` audit), dual L2/L3 projections, and formal `rigPlanRequest` / `sceneRequest` builders |
 | `generation/rig/compile.mjs` & `audit.mjs` & `prompt.md` | **L2** Deterministic 2D cross-object relation compiler (5 orthogonal primitives + events + state inheritance + diagnostics) and writer-facing rig summary |
-| `generation/rig/wrappers.mjs` & `package.mjs` & `writer-prompt.md` | **L3** Optional thin wrappers, world-anchor native SVG authoring rules, and unified `direction.json` + 5-way SHA-256 packaging |
-| `generation/rig/verify/v1-whitebox.mjs` | **V1** Headless Chrome integrity audit, DOM binding scan, and automated counterfactual perturbation probes |
+| `generation/rig/audio-assets.mjs` & `audio.mjs` | **L2 Audio** Offline-first pluggable audio asset resolver (`file` / `synth` / `tts` → canonical 48 kHz stereo PCM WAV), idempotent `aud_*` event materialization, anti-fake-event audio plan compiler, and sample-exact 48 kHz stereo offline mixdown with cosine auto-ducking & soft limiting |
+| `generation/rig/wrappers.mjs` & `package.mjs` & `writer-prompt.md` | **L3** Optional thin wrappers, world-anchor native SVG authoring rules, unified `direction.json` (5–9 SHA-256 hashes), single-`<Audio>` offline-mix mount, and independent read-only `audio` prop |
+| `generation/rig/verify/v1-whitebox.mjs` | **V1-A / V1-B** Headless Chrome integrity audit, AST scene firewall, DOM binding scan, unfiltered all-frame Chrome audio clearance + `checkAudioClip`, visual & Node audiovisual counterfactual probes, and V1-B delivered MP4/WAV per-channel stereo cross-correlation & health checks |
 | `generation/rig/verify/v2-visual-pack.mjs` & `v2-audit-prompt.md` | **V2** Leak-free visual evidence pack builder (full frames, single-entity crops, interacting-pair crops, binding overlays) and audit validator |
-| `generation/rig/verify/v3-repair.mjs` | **V3** Layer-routing triage and byte-locked L3 repair gate |
-| `generation/rig/rig.test.mjs` & `verify/verify.test.mjs` | Full positive and adversarial negative regression suites (54 tests including live headless Chrome probes) |
-| `src/`, `bin/c2v.mjs`, `tests/` | Core Remotion runtime, contract/clock checker, PNG-default renderer (`src/render-jobs.mjs`), and 94 unit tests |
+| `generation/rig/verify/v3-repair.mjs` | **V3** Layer-routing triage and full-tree byte-locked L3 repair gate (protects L1/L2 & `public/audio/*`) |
+| `generation/rig/rig.test.mjs`, `audio.test.mjs` & `verify/verify.test.mjs` | Full positive and adversarial negative regression suites (including live headless Chrome probes and real Remotion WAV/MP4 audio rendering) |
+| `src/`, `src/ffbin.mjs`, `bin/c2v.mjs`, `tests/` | Core Remotion runtime, isolated `ffmpeg`/`ffprobe` resolver, contract/clock checker, PNG-default renderer (`src/render-jobs.mjs`), and 94 unit tests |
 | `scripts/relation-probe/binding/` | Unmodified DOM identity scanner (`scanBindings`) and inline `@id.part` protocol shared between generation and verification |
 | `docs/method-overview.md` | Complete method architecture, boundaries, and limitations |
 
@@ -82,7 +83,10 @@ npm test
 # 2. L1 Director Storyboard, L2 Relation Solver, Packaging & Binding tests
 npm run test:generation
 
-# 3. Live headless Chrome V1 whitebox counterfactual probes, V2 evidence pack & V3 gated repair
+# 3. Bidirectional audio binding, offline mixdown, V1-A/V1-B & real renderMedia tests (15 tests)
+npm run test:audio
+
+# 4. Live headless Chrome V1 whitebox counterfactual probes, V2 evidence pack & V3 gated repair
 npm run test:verify
 
 # Run everything
@@ -94,8 +98,10 @@ npm run test:all
 ```js
 import { storyboardRequest, rigPlanRequest, sceneRequest, checkStoryboardForRequest } from './generation/rig/storyboard.mjs';
 import { compileRig, diagnoseRig } from './generation/rig/compile.mjs';
+import { resolveAudioManifest } from './generation/rig/audio-assets.mjs';
+import { bindAudioEvents, deriveAudioPlan, compileAudioPlan, mixAudioPlan } from './generation/rig/audio.mjs';
 import { rigProjectFiles } from './generation/rig/package.mjs';
-import { runV1Verification } from './generation/rig/verify/v1-whitebox.mjs';
+import { runV1Verification, verifyV1RenderedAudio } from './generation/rig/verify/v1-whitebox.mjs';
 import { buildV2EvidencePack, validateVisualAudit } from './generation/rig/verify/v2-visual-pack.mjs';
 import { prepareL3RepairPacket, applyAndGateL3Edit } from './generation/rig/verify/v3-repair.mjs';
 ```
@@ -104,8 +110,8 @@ import { prepareL3RepairPacket, applyAndGateL3Edit } from './generation/rig/veri
 
 ## Scope & Current Limitations
 
-- **Current Scope**: 2D programmatic vector animation (narrative illustration, graphic storytelling, UI/product walkthroughs, educational diagrams) rendered via React/SVG + Remotion.
+- **Current Scope**: 2D programmatic vector animation with synchronized offline narration/SFX/BGM (narrative illustration, graphic storytelling, UI/product walkthroughs, educational diagrams) rendered via React/SVG + Remotion.
 - **Not Yet Covered**:
   - Photorealistic diffusion video or 3D/4D engines (Blender / Three.js);
-  - Audio/TTS master-clock synchronization and external image/asset generation pipelines;
+  - External generative image/asset pipelines and multi-speaker lip-sync phoneme alignment;
   - Non-rigid cloth/fluid dynamics, multi-segment (>2) chains, arbitrary rotated polygon collisions, and multi-agent crowd avoidance.

@@ -20,7 +20,7 @@
 
 **其他前提**：
 - 原始 `input` 才是依据，`briefHash` 原样带回，禁止改写原题要求或把自己的创作假设冒充成用户硬要求；新导演请求（`storyboardRequest` 默认 `requireDirectorStaging: true`）要求完整填写 `style.palette / visualGrammar / lookSheet`、顶层 `arc` 与全部 `beats[].staging`。
-- 本管线当前为无声视觉流水线（不承载配音或音频静默节奏；除非任务方另行提供音频资产与合同）。
+- **可选声音设计（当题面需要音频或 `requireAudio: true` 时填写）**：顶层 `audio`（`{ mood, bgm?: { style, asset?, duckOnSpeech? }, cues: [{ id, event?, beat?, kind, description, asset? }] }`）与逐拍可选 `beats[].narration`（`{ id (≤54字符), text, language?, speaker?, asset?, padBeforeFrames?, padAfterFrames? (>=1) }`）。声音设计只写纯语义与事件/拍引用，**绝不写帧号、秒数或分贝数值，严禁出现 `@id`**；固定帧数下每段旁白须简洁以适应对应拍窗（超出拍窗会被资产层实测硬拒）。无声任务直接省略 `audio` 与 `narration`。
 
 ### 破除“不进身份表 = 不画背景”的误解（写实饱满准则）
 - **不给纯装饰环境建 `@id`，绝不意味着画面留空或画极简白板！** 纯装饰背景、中景建筑/陈设道具与光影氛围必须完整、丰满、具象地写进每拍 `staging.environment.{background, midground, lighting}`，由 L3 直接铺满整幅画布与相机全区间绘制。
