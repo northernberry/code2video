@@ -3564,3 +3564,67 @@ test('L1 Director Storyboard end-to-end packaging: rigProjectFiles + verifyV1Int
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('C1 velocity inheritance (initialVelocity: "inherit" | number): seamless momentum continuity across stopEvent->startEvent contact handoff + negative schema gates', () => {
+  const baseSpec = {
+    fps: 30,
+    frames: 120,
+    entities: [
+      { id: 'puck', rest: { w: 40, h: 40, d: 40 }, x: 0, y: 0, z: 0 },
+      { id: 'bumper', rest: { w: 60, h: 60, d: 100 }, x: 0, y: 0, z: 200 },
+      { id: 'wall', rest: { w: 80, h: 80, d: 20 }, x: 0, y: 0, z: 300 },
+    ],
+    events: [
+      { id: 'ev_hit', on_contact: { a: 'puck.front', b: 'bumper.back', axis: 'z', tolerance: 1, requireCrossOverlap: true } },
+    ],
+    relations: [
+      { id: 'rel_compress', type: 'span', entity: 'bumper', axis: 'z', startAnchor: 'puck.front', endAnchor: 'wall.back', mode: 'compress', anchorSide: 'end', volumePreserve: 0.5, when: ['ev_hit', 120] },
+    ],
+    drivers: [
+      { id: 'drv_launch', target: 'puck.z', easing: 'easeIn', keys: [[0, 0], [45, 220]], stopEvent: 'ev_hit', relative: true },
+      { id: 'drv_compress', target: 'puck.z', startEvent: 'ev_hit', relative: true, initialVelocity: 'inherit', keys: [[0, 0], [20, 50]] },
+    ],
+  };
+
+  const compiled = compileRig(baseSpec);
+  const fHit = compiled.events.ev_hit;
+  assert.ok(Number.isInteger(fHit) && fHit > 25 && fHit < 45, `Expected contact event, got ${fHit}`);
+
+  const vBefore = compiled(fHit - 1).entities.puck.z - compiled(fHit - 2).entities.puck.z;
+  const vAfter = compiled(fHit + 1).entities.puck.z - compiled(fHit).entities.puck.z;
+  assert.ok(vBefore > 6.0, `Expected high incoming velocity before impact, got ${vBefore}`);
+  assert.ok(vAfter > 5.0, `Expected inherited high velocity right after impact (no free-space hesitation!), got ${vAfter}`);
+  assert.ok(Math.abs(vAfter - vBefore) < 1.2, `Expected smooth C1 velocity continuity across impact (vBefore=${vBefore.toFixed(3)}, vAfter=${vAfter.toFixed(3)})`);
+
+  // Immediate bumper compression on the very next frame after contact + smooth zero-velocity rest at peak
+  const dAtHit = compiled(fHit).entities.bumper.d;
+  const dNext = compiled(fHit + 1).entities.bumper.d;
+  assert.ok(dAtHit - dNext > 4.0, `Expected immediate compression on fHit+1 (dAtHit=${dAtHit}, dNext=${dNext})`);
+
+  const vAtPeak = compiled(fHit + 20).entities.puck.z - compiled(fHit + 19).entities.puck.z;
+  assert.ok(Math.abs(vAtPeak) < 0.35, `Expected smooth deceleration to rest at peak compression, got vAtPeak=${vAtPeak}`);
+  assert.ok(Math.abs((compiled(fHit + 20).entities.puck.z - compiled(fHit).entities.puck.z) - 50) < 1e-6);
+
+  // Explicit numeric initialVelocity matches derivative at t=0
+  const explicitSpec = {
+    fps: 30,
+    frames: 40,
+    entities: [{ id: 'box', rest: { w: 20, h: 20 }, x: 0, y: 0 }],
+    events: [],
+    relations: [],
+    drivers: [{ id: 'd_num', target: 'box.x', initialVelocity: 10, keys: [[0, 0], [20, 100]] }],
+  };
+  const explicitRig = compileRig(explicitSpec);
+  const step0 = explicitRig(1).entities.box.x - explicitRig(0).entities.box.x;
+  assert.ok(Math.abs(step0 - 9.75) < 0.5, `Expected explicit Hermite initial slope ~10 px/f, got ${step0}`);
+  assert.ok(Math.abs(explicitRig(20).entities.box.x - 100) < 1e-6);
+
+  // Negative schema gates: invalid initialVelocity type / < 2 keys rejected with C2V_RIG_SCHEMA
+  const badType = structuredClone(explicitSpec);
+  badType.drivers[0].initialVelocity = 'auto';
+  assert.throws(() => compileRig(badType), e => e.code === 'C2V_RIG_SCHEMA');
+
+  const tooFewKeys = structuredClone(explicitSpec);
+  tooFewKeys.drivers[0].keys = [[0, 0]];
+  assert.throws(() => compileRig(tooFewKeys), e => e.code === 'C2V_RIG_SCHEMA');
+});

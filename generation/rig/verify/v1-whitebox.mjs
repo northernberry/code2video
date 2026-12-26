@@ -3207,6 +3207,10 @@ export function verifyV1AudioCounterfactual(direction, compiled = null) {
             try {
               pertAudio = compileAudioPlan(pertCompiled, audioPlan, audioManifest, beats);
             } catch (err) {
+              // If an aggressive probe delta merely pushed an event-bound narration clip into a film-end/neighbor boundary, try another delta first
+              if (err?.code === 'C2V_AUDIO_OVERFLOW' || err?.code === 'C2V_AUDIO_OVERLAP') {
+                continue;
+              }
               foundProbe = {
                 cueId: cue.id,
                 l1Event: cue.event,
@@ -3267,16 +3271,37 @@ export function verifyV1AudioCounterfactual(direction, compiled = null) {
               }
             }
 
-            // Control check: narration (aud_*), BGM, and static beat-bound SFX must remain at 0 drift
+            // Control check: static narration, BGM, and static beat-bound SFX must remain at 0 drift;
+            // dynamic event-anchored narration clips must track their bound event shift cleanly!
             let controlsChecked = 0;
             for (const baseCtrl of baseAudio.clips) {
+              const boundNarEvent = baseCtrl.bus === 'narration' ? baseCtrl.trigger?.event : undefined;
+              const pertCtrl = pertClipById.get(baseCtrl.id);
+              if (boundNarEvent !== undefined) {
+                if (boundNarEvent === shiftedRealizer) {
+                  const narDelta = pertCtrl ? pertCtrl.masterIn - baseCtrl.masterIn : null;
+                  if (narDelta !== deltaF) {
+                    cueOk = false;
+                    diagnostics.push({
+                      code: 'V1_AUDIO_COUNTERFACTUAL_DECOUPLED',
+                      severity: 'critical',
+                      layer: 'L2_audio',
+                      cueId: baseCtrl.cueId,
+                      controlClipId: baseCtrl.id,
+                      eventDelta: deltaF,
+                      audioDelta: narDelta,
+                      message: `Event-anchored narration "${baseCtrl.id}" failed to track "${shiftedRealizer}" shift (${narDelta}f vs ${deltaF}f)`,
+                    });
+                  }
+                }
+                continue;
+              }
               const isControl =
                 baseCtrl.bus === 'narration' ||
                 baseCtrl.bus === 'bgm' ||
                 (baseCtrl.bus === 'sfx' && !baseCtrl.l1Event);
               if (!isControl) continue;
               controlsChecked++;
-              const pertCtrl = pertClipById.get(baseCtrl.id);
               const drift = pertCtrl ? pertCtrl.masterIn - baseCtrl.masterIn : null;
               if (drift !== 0) {
                 cueOk = false;

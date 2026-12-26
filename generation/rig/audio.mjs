@@ -154,7 +154,7 @@ export function findRealizersForL1Event(rigPlan, l1EventId) {
     // that this L1 event is dynamically realized; when[1] is merely the upper window
     // bound where a *subsequent* event terminates an earlier state (e.g., [0, ev_grasp]).
     const onset = Array.isArray(d.when) ? refTimeEventName(d.when[0]) : null;
-    const refs = [refTimeEventName(d.startEvent), refTimeEventName(d.stopEvent), onset].filter(Boolean);
+    const refs = [refTimeEventName(d.startEvent), onset].filter(Boolean);
     if (refs.some(id => dynamicEvents.has(id))) dynamicDrivers.push(d.id);
   }
 
@@ -179,17 +179,35 @@ export function findRealizersForL1Event(rigPlan, l1EventId) {
 // ============================================================================
 export function deriveAudioPlan(storyboard, rigPlan, audioManifest, overrides = {}) {
   const cuesOverride = overrides?.cues ?? {};
+  const narOverride = overrides?.narration ?? {};
   const clips = [];
 
-  // 1. Narration clips pinned to Phase-1 measured schedule
+  // 1. Narration clips (default pinned to Phase-1 measured schedule; optional surgical event/frame/offset override)
   for (const nar of audioManifest?.narrationSchedule ?? []) {
-    const ov = cuesOverride[nar.id] ?? {};
+    const ov = { ...(cuesOverride[nar.id] ?? {}), ...(narOverride[nar.id] ?? {}) };
+    let trigger;
+    if (ov.event !== undefined) {
+      trigger = {
+        event: ov.event,
+        ...(Number.isInteger(ov.offsetFrames) && ov.offsetFrames !== 0 ? { offsetFrames: ov.offsetFrames } : {}),
+      };
+    } else if (ov.beat !== undefined) {
+      trigger = {
+        beat: ov.beat,
+        edge: ov.edge ?? 'start',
+        ...(Number.isInteger(ov.offsetFrames) && ov.offsetFrames !== 0 ? { offsetFrames: ov.offsetFrames } : {}),
+      };
+    } else if (Number.isInteger(ov.frame)) {
+      trigger = { frame: ov.frame };
+    } else {
+      trigger = { frame: nar.masterIn + (Number.isInteger(ov.offsetFrames) ? ov.offsetFrames : 0) };
+    }
     clips.push({
       id: `clip_nar_${nar.id}`,
       cueId: nar.id,
       bus: 'narration',
       assetId: nar.assetId,
-      trigger: { frame: nar.masterIn },
+      trigger,
       gainDb: ov.gainDb ?? DEFAULT_BUS_GAIN_DB.narration,
       duckBgm: true,
     });
@@ -297,6 +315,16 @@ export function validateAudioPlan(storyboard, rigPlan, audioPlan, audioManifest)
     if (tr.event !== undefined && !rigEventsById.has(tr.event)) {
       throw audioError('C2V_AUDIO_UNRESOLVED_EVENT', `Clip "${clip.id}" references unknown rig event "${tr.event}"`);
     }
+    if (
+      clip.bus === 'narration' &&
+      tr.event !== undefined &&
+      tr.event.startsWith(`${AUDIO_EVENT_PREFIX}${clip.cueId}_`)
+    ) {
+      throw audioError(
+        'C2V_AUDIO_NARRATION_CYCLE',
+        `Narration clip "${clip.id}" cannot trigger on its own audio anchor "${tr.event}"`
+      );
+    }
     if (tr.beat !== undefined) {
       if (!beatIds.has(tr.beat)) {
         throw audioError('C2V_AUDIO_PLAN_SCHEMA', `Clip "${clip.id}" references unknown beat "${tr.beat}"`);
@@ -378,8 +406,7 @@ export function compileAudioPlan(rigCompiled, audioPlan, audioManifest, beats) {
   const compiledClips = [];
   const resolvedEvents = {};
   const duckWindows = [];
-
-  let prevNarOut = 0;
+  const narIntervals = [];
 
   for (const clip of audioPlan.clips ?? []) {
     const asset = audioManifest.assets?.[clip.assetId];
@@ -437,10 +464,7 @@ export function compileAudioPlan(rigCompiled, audioPlan, audioManifest, beats) {
       if (masterOut > frames) {
         throw audioError('C2V_AUDIO_OVERFLOW', `Narration clip "${clip.id}" overflows film end (${masterOut} > ${frames})`);
       }
-      if (masterIn < prevNarOut) {
-        throw audioError('C2V_AUDIO_OVERLAP', `Narration clip "${clip.id}" overlaps previous narration (${masterIn} < ${prevNarOut})`);
-      }
-      prevNarOut = masterOut;
+      narIntervals.push({ id: clip.id, masterIn, masterOut });
     } else {
       masterOut = Math.min(frames, masterIn + desiredDuration);
     }
@@ -474,6 +498,17 @@ export function compileAudioPlan(rigCompiled, audioPlan, audioManifest, beats) {
     resolvedEvents[clip.cueId] = masterIn;
     if (clip.bus === 'narration' || clip.duckBgm) {
       duckWindows.push({ startFrame: masterIn, endFrame: masterOut, cueId: clip.cueId, bus: clip.bus });
+    }
+  }
+
+  // Pairwise narration non-overlap check (order-independent so event-anchored narration shifts are checked safely)
+  narIntervals.sort((a, b) => a.masterIn - b.masterIn || a.masterOut - b.masterOut);
+  for (let i = 1; i < narIntervals.length; i++) {
+    if (narIntervals[i].masterIn < narIntervals[i - 1].masterOut) {
+      throw audioError(
+        'C2V_AUDIO_OVERLAP',
+        `Narration clip "${narIntervals[i].id}" overlaps "${narIntervals[i - 1].id}" (${narIntervals[i].masterIn} < ${narIntervals[i - 1].masterOut})`
+      );
     }
   }
 

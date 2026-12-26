@@ -362,6 +362,20 @@ function evalDriverKeys(drv, t, eSpec, pose, curAttach, entities, poses) {
   const [a, va] = keys[j - 1], [b, vb, segEase] = keys[j];
   const x = resolveKeyVal(va, j - 1, drv, eSpec, pose, curAttach, entities, poses);
   const y = resolveKeyVal(vb, j, drv, eSpec, pose, curAttach, entities, poses);
+  if (j === 1 && Number.isFinite(drv._initVel)) {
+    const dt = b - a;
+    const u = (t - a) / dt;
+    const u2 = u * u;
+    const u3 = u2 * u;
+    const m0 = drv._initVel * dt;
+    let m1 = 0;
+    if (keys.length > 2 && segEase !== 'easeOut' && segEase !== 'easeInOut') {
+      const [c, vc] = keys[2];
+      const z = resolveKeyVal(vc, 2, drv, eSpec, pose, curAttach, entities, poses);
+      m1 = ((z - y) / (c - b)) * dt;
+    }
+    return (2 * u3 - 3 * u2 + 1) * x + (u3 - 2 * u2 + u) * m0 + (-2 * u3 + 3 * u2) * y + (u3 - u2) * m1;
+  }
   const u = applyEasing((t - a) / (b - a), segEase ?? drv.easing ?? 'linear');
   return x + (y - x) * u;
 }
@@ -879,6 +893,15 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
       if (d.easing !== undefined && !EASINGS.has(d.easing)) {
         throw rigError('C2V_RIG_SCHEMA', `Invalid easing "${d.easing}" in driver ${d.id}`);
       }
+      if (d.initialVelocity !== undefined) {
+        const validInitVel = d.initialVelocity === 'inherit' || Number.isFinite(d.initialVelocity);
+        if (!validInitVel) {
+          throw rigError('C2V_RIG_SCHEMA', `Invalid initialVelocity "${d.initialVelocity}" in driver ${d.id}: expected "inherit" or finite number`);
+        }
+        if (!Array.isArray(d.keys) || d.keys.length < 2) {
+          throw rigError('C2V_RIG_SCHEMA', `initialVelocity requires at least 2 keyframes in driver ${d.id}`);
+        }
+      }
       if (!Array.isArray(d.keys) || !d.keys.length) throw rigError('C2V_RIG_SCHEMA', `Empty keys in driver ${d.id}`);
       parsedKeys = [];
       for (let i = 0; i < d.keys.length; i++) {
@@ -943,6 +966,7 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
       _releaseDelta: undefined,
       _releaseAnchorSide: undefined,
       _releaseCrossAnchor: undefined,
+      _initVel: undefined,
       _currentSnap: new Map(),
     };
     driversByEntity.get(entity).push(drvObj);
@@ -1086,6 +1110,9 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
   });
   const basePose = new Map([...entities.entries()].map(([id, e]) => [id, makeInitialPose(e)]));
   const lastWorldPose = new Map([...entities.entries()].map(([id, e]) => [id, makeInitialPose(e)]));
+  const lastFrameDelta = new Map([...entities.entries()].map(([id]) => [id, {
+    x: 0, y: 0, z: 0, w: 0, h: 0, d: 0, rotation: 0, rotX: 0, rotY: 0,
+  }]));
   const lastSpanMeta = new Map([...entities.entries()].map(([id]) => [id, Object.create(null)]));
   const prevAttach = new Map();       // entityId -> active attach relation at f-1
   const spanEverActive = new Map();   // relId -> boolean
@@ -1103,6 +1130,7 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
     const snapCoupleRef = new Map(coupleRefSnap);
     const snapPrevRel = allDrivers.map(d => d._prevRelVal);
     const snapSpringInit = allDrivers.map(d => [d._releaseDelta, d._releaseAnchorSide, d._releaseCrossAnchor]);
+    const snapInitVel = allDrivers.map(d => d._initVel);
     const snapCurrent = allDrivers.map(d => new Map(d._currentSnap));
 
     let poses, managedMap, frameOrder = entityIds, pendingHandoffs = [], iterDiags = [];
@@ -1125,6 +1153,7 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
         for (let i = 0; i < allDrivers.length; i++) {
           allDrivers[i]._prevRelVal = snapPrevRel[i];
           [allDrivers[i]._releaseDelta, allDrivers[i]._releaseAnchorSide, allDrivers[i]._releaseCrossAnchor] = snapSpringInit[i];
+          allDrivers[i]._initVel = snapInitVel[i];
           allDrivers[i]._currentSnap = new Map(snapCurrent[i]);
         }
       }
@@ -1232,6 +1261,11 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
             if (!bypassWhenOnStop && drv.when && !isWindowActive(drv.when, f, events, frames)) continue;
 
             const localT = drv.startEvent === undefined ? f : f - startF;
+            if (drv.initialVelocity !== undefined && drv._initVel === undefined) {
+              drv._initVel = drv.initialVelocity === 'inherit'
+                ? (lastFrameDelta.get(eid)?.[drv._prop] ?? 0)
+                : drv.initialVelocity;
+            }
             let val;
             if (isStopFrame && drv._frozenStopVal !== null) {
               val = drv._frozenStopVal;
@@ -1780,6 +1814,21 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
 
     // Commit per-frame converged iteration diagnostics (never transient pre-convergence iter=0 artifacts)
     for (const d of iterDiags) diag.add(d.key, d.err, d.frame, d.severity);
+
+    // Update converged per-entity base velocity for C¹ initialVelocity inheritance on subsequent frames
+    for (const [eid, bp] of basePose) {
+      const prevBp = snapBasePose.get(eid);
+      const vel = lastFrameDelta.get(eid);
+      vel.x = bp.x - prevBp.x;
+      vel.y = bp.y - prevBp.y;
+      vel.z = bp.z - prevBp.z;
+      vel.w = bp.w - prevBp.w;
+      vel.h = bp.h - prevBp.h;
+      vel.d = bp.d - prevBp.d;
+      vel.rotation = bp.rotation - prevBp.rotation;
+      vel.rotX = bp.rotX - prevBp.rotX;
+      vel.rotY = bp.rotY - prevBp.rotY;
+    }
 
     // Track closest approach telemetry for unresolved on_contact events in diagnostic collection mode
     if (collectDiagnostics) {

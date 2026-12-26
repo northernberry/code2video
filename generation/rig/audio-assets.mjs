@@ -45,6 +45,26 @@ const SFX_KIND_TO_PRESET = {
   typing: 'click',
   bite: 'bite',
   crunch: 'bite',
+  servo: 'servo',
+  motor: 'servo',
+  glide: 'servo',
+  track: 'servo',
+  hum: 'servo',
+  slide: 'slide',
+  rail: 'slide',
+  disassemble: 'slide',
+  retract: 'slide',
+  launch: 'launch',
+  fire: 'launch',
+  release: 'launch',
+  detent: 'detent',
+  lock: 'detent',
+  commit: 'detent',
+  check: 'detent',
+  verify: 'detent',
+  pending: 'detent',
+  settle: 'detent',
+  step: 'detent',
 };
 
 const BGM_STYLE_TO_PRESET = {
@@ -213,6 +233,10 @@ export function synthesizePreset(preset, options = {}) {
       spring: 0.42,
       whoosh: 0.36,
       chime: 0.65,
+      servo: 0.48,
+      slide: 0.38,
+      launch: 0.26,
+      detent: 0.09,
       warm_pad: 6.0,
       minimal_pulse: 4.0,
     };
@@ -324,6 +348,69 @@ export function synthesizePreset(preset, options = {}) {
       right[i] = crack * env * 0.96;
     }
     removeDcAndNormalize(left, right, 0.70, 5);
+  } else if (p === 'servo') {
+    // Smooth precision electromechanical servo glide (subtle harmonic whine + damped air bearing)
+    let phase1 = 0, phase2 = 0, lp = 0;
+    for (let i = 0; i < n; i++) {
+      const t = i / sr;
+      const u = i / (n - 1);
+      const env = Math.sin(Math.PI * Math.pow(u, 0.85));
+      const f = 145 + 115 * Math.sin(Math.PI * u);
+      phase1 += (2 * Math.PI * f) / sr;
+      phase2 += (2 * Math.PI * f * 2.5) / sr;
+      const raw = rand() * 2 - 1;
+      lp = lp * 0.91 + raw * 0.09;
+      const motor = 0.55 * Math.sin(phase1) + 0.18 * Math.sin(phase2) + 0.32 * lp;
+      left[i] = motor * env;
+      right[i] = (motor * 0.96 + 0.04 * lp) * env;
+    }
+    removeDcAndNormalize(left, right, 0.56, 22);
+  } else if (p === 'slide') {
+    // Damped brushed-metal rail glide (band-limited friction texture + gentle low resonance)
+    let lp1 = 0, lp2 = 0, dc = 0, phase = 0;
+    for (let i = 0; i < n; i++) {
+      const u = i / (n - 1);
+      const env = Math.sin(Math.PI * Math.pow(u, 0.78));
+      const raw = rand() * 2 - 1;
+      const cut = 0.045 + 0.08 * Math.sin(Math.PI * u);
+      lp1 += cut * (raw - lp1);
+      lp2 += cut * (lp1 - lp2);
+      dc += 0.015 * (lp2 - dc);
+      phase += (2 * Math.PI * (120 + 60 * u)) / sr;
+      const body = (lp2 - dc) * 1.15 + 0.18 * Math.sin(phase);
+      left[i] = body * env;
+      right[i] = body * 0.97 * env;
+    }
+    removeDcAndNormalize(left, right, 0.60, 18);
+  } else if (p === 'launch') {
+    // Crisp electromagnetic impulse + short damped air-rail release (no bubbly pitch-drop)
+    let phase = 0, lp = 0, dc = 0;
+    for (let i = 0; i < n; i++) {
+      const t = i / sr;
+      const f = 92 + 190 * Math.exp(-t * 42);
+      phase += (2 * Math.PI * f) / sr;
+      const raw = rand() * 2 - 1;
+      lp = lp * 0.80 + raw * 0.20;
+      dc += 0.02 * (lp - dc);
+      const pulse = Math.sin(phase) * Math.exp(-t * 22) * 0.85;
+      const release = (lp - dc) * Math.min(1, t / 0.01) * Math.exp(-t * 16) * 0.75;
+      left[i] = pulse + release;
+      right[i] = (pulse + release * 0.94) * 0.98;
+    }
+    removeDcAndNormalize(left, right, 0.70, 6);
+  } else if (p === 'detent') {
+    // Restrained crisp tactile mechanical/editorial detent click (dry, short, zero droplet pitch-drop)
+    let lp = 0;
+    for (let i = 0; i < n; i++) {
+      const t = i / sr;
+      const raw = rand() * 2 - 1;
+      lp = lp * 0.62 + raw * 0.38;
+      const transient = (raw - lp) * Math.exp(-t * 170) * 0.75;
+      const body = (0.55 * Math.sin(2 * Math.PI * 880 * t) + 0.30 * Math.sin(2 * Math.PI * 1760 * t)) * Math.exp(-t * 78);
+      left[i] = transient + body;
+      right[i] = (transient * 0.95 + body) * 0.98;
+    }
+    removeDcAndNormalize(left, right, 0.62, 4);
   } else if (p === 'warm_pad') {
     // Gentle evolving Cmaj7 -> Am7 -> Fmaj7 -> G6 pad
     const chords = [
@@ -713,7 +800,11 @@ export function measureCanonicalWav(wavPathOrBuf, fps) {
 
 export function resolvePresetForCue(cue) {
   const kind = String(cue?.kind ?? 'pop').toLowerCase().trim();
-  return SFX_KIND_TO_PRESET[kind] ?? 'pop';
+  if (SFX_KIND_TO_PRESET[kind]) return SFX_KIND_TO_PRESET[kind];
+  for (const [k, v] of Object.entries(SFX_KIND_TO_PRESET)) {
+    if (kind.includes(k)) return v;
+  }
+  return 'pop';
 }
 
 export function resolvePresetForBgm(bgm) {
