@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { digest } from '../../../src/contracts.mjs';
+import { execFf } from '../../../src/ffbin.mjs';
 import { rigProjectFiles } from '../package.mjs';
 import { compileRig } from '../compile.mjs';
 import { storyboardRequest } from '../storyboard.mjs';
@@ -19,6 +20,7 @@ import {
   selectVerificationFrames,
   verifyV1Dom,
   verifyV1Integrity,
+  verifyV1RenderedVideo,
 } from './v1-whitebox.mjs';
 import { buildV2EvidencePack, validateVisualAudit } from './v2-visual-pack.mjs';
 import { applyAndGateL3Edit, prepareL3RepairPacket } from './v3-repair.mjs';
@@ -264,37 +266,17 @@ async function writePackagedProjectToTemp(pkg) {
   return dir;
 }
 
-const HAS_LOCAL_W0448 = existsSync(FROZEN_W0448_PROJECT);
-let activePositiveProject = FROZEN_W0448_PROJECT;
-let activePackOutDir = W0448_PACK_OUT_DIR;
-let tempFallbackRoot = null;
-let frozenBaselineHashes = null;
+const frozenBaselineHashes = hashTree(FROZEN_W0448_PROJECT);
 let cachedW0448V1 = null;
 
-test.before(async () => {
-  if (!HAS_LOCAL_W0448) {
-    tempFallbackRoot = await mkdtemp(join(tmpdir(), 'c2v-verify-pos-'));
-    activePositiveProject = await writePackagedProjectToTemp(createSyntheticRigProjectFiles());
-    activePackOutDir = join(tempFallbackRoot, 'pack');
-  }
-  frozenBaselineHashes = hashTree(activePositiveProject);
-});
-
-test.after(async () => {
-  if (tempFallbackRoot) {
-    await rm(activePositiveProject, { recursive: true, force: true });
-    await rm(tempFallbackRoot, { recursive: true, force: true });
-  }
-});
-
 // ============================================================================
-// Positive Tests: Frozen W0448 (or built-in synthetic project on fresh clone)
+// Positive Tests: Frozen W0448 v2-slim V1 Whitebox + V2 Visual Evidence Pack
 // ============================================================================
-test('Positive: V1 whitebox passes (5 hashes, recomputed events, 100% scanBindings, 0 leaks/NaN, counterfactual probes, camera-inverse scene coords)', async () => {
-  const v1 = await runV1Verification(activePositiveProject);
+test('Positive: W0448 v2-slim passes V1 whitebox (5 hashes, recomputed events, 100% scanBindings, 0 leaks/NaN, >=2 counterfactual probes, camera-inverse scene coords)', async () => {
+  const v1 = await runV1Verification(FROZEN_W0448_PROJECT);
   cachedW0448V1 = v1;
 
-  assert.equal(v1.ok, true, `Expected V1 pass, got diagnostics: ${JSON.stringify(v1.diagnostics)}`);
+  assert.equal(v1.ok, true, `Expected W0448 V1 pass, got diagnostics: ${JSON.stringify(v1.diagnostics)}`);
   assert.equal(v1.verdict, 'pass');
   assert.equal(v1.integrity.ok, true);
   assert.equal(v1.integrity.hashes.ok, true);
@@ -310,38 +292,31 @@ test('Positive: V1 whitebox passes (5 hashes, recomputed events, 100% scanBindin
   assert.equal(v1.dom.bindingSummary.locatedRate, 1);
   assert.equal(v1.dom.bindingSummary.missingOrBrokenCount, 0);
   assert.equal(v1.dom.bindingSummary.offstageLeakCount, 0);
-  assert.ok(v1.dom.samples.length >= (HAS_LOCAL_W0448 ? 10 : 4) && v1.dom.samples.length <= 16);
+  assert.ok(v1.dom.samples.length >= 10 && v1.dom.samples.length <= 16);
 
   // Verify camera-inverse scene coordinate projection keeps stationary objects invariant under zoom!
-  const zoomedSamples = v1.dom.samples.filter(s => s.cameraPresent && s.cameraMatrix && Math.abs(s.cameraMatrix[0] - 1) > 0.1);
+  const zoomedSamples = v1.dom.samples.filter(s => s.cameraPresent && s.cameraMatrix && Math.abs(s.cameraMatrix[0] - 1) > 0.2);
   const unzoomedSamples = v1.dom.samples.filter(s => s.cameraPresent && s.cameraMatrix && Math.abs(s.cameraMatrix[0] - 1) < 0.01);
-  assert.ok(zoomedSamples.length >= 1, 'Expected at least one zoomed camera frame in samples');
-  assert.ok(unzoomedSamples.length >= 1, 'Expected at least one unzoomed camera frame in samples');
-  if (HAS_LOCAL_W0448) {
-    const lateBeats = v1.integrity.direction.storyboard.beats.slice(-2);
-    const unzoomedLate = v1.dom.samples.find(s => s.beatId === lateBeats[0].id);
-    const zoomedLate = v1.dom.samples.find(s => s.beatId === lateBeats[1].id && s.cameraMatrix && s.cameraMatrix[0] > 1.5);
-    assert.ok(unzoomedLate && zoomedLate, 'Expected unzoomed and zoomed late samples');
-    const commonKeys = unzoomedLate.expectedVisible.filter(k => zoomedLate.expectedVisible.includes(k) && !k.includes('.'));
-    assert.ok(commonKeys.length >= 2);
-    for (const k of commonKeys) {
-      const b1 = unzoomedLate.boxes[k];
-      const b2 = zoomedLate.boxes[k];
-      assert.ok(b1 && b2, `Missing box for ${k}`);
-      assert.equal(b2.coordSpace, 'camera_inverse_bbox');
-      const sceneDrift = Math.hypot(b2.centerScene[0] - b1.centerScene[0], b2.centerScene[1] - b1.centerScene[1]);
-      assert.ok(sceneDrift < 1.0, `Camera inverse failed to stabilize ${k}: sceneDrift=${sceneDrift}`);
-    }
-  } else {
-    const z = zoomedSamples[0];
-    const u = unzoomedSamples[0];
-    assert.equal(z.boxes.marker.coordSpace, 'camera_inverse_bbox');
-    const drift = Math.hypot(z.boxes.marker.centerScene[0] - u.boxes.marker.centerScene[0], z.boxes.marker.centerScene[1] - u.boxes.marker.centerScene[1]);
-    assert.ok(drift < 1.0, `Camera inverse failed to stabilize marker: drift=${drift}`);
+  assert.ok(zoomedSamples.length >= 1, 'Expected at least one zoomed camera frame in W0448 samples');
+  assert.ok(unzoomedSamples.length >= 1, 'Expected at least one unzoomed camera frame in W0448 samples');
+  // Find a frame pair in the last beat (same static scene under zoom vs unzoomed)
+  const lateBeats = v1.integrity.direction.storyboard.beats.slice(-2);
+  const unzoomedLate = v1.dom.samples.find(s => s.beatId === lateBeats[0].id);
+  const zoomedLate = v1.dom.samples.find(s => s.beatId === lateBeats[1].id && s.cameraMatrix && s.cameraMatrix[0] > 1.5);
+  assert.ok(unzoomedLate && zoomedLate, 'Expected unzoomed and zoomed late samples');
+  const commonKeys = unzoomedLate.expectedVisible.filter(k => zoomedLate.expectedVisible.includes(k) && !k.includes('.'));
+  assert.ok(commonKeys.length >= 2);
+  for (const k of commonKeys) {
+    const b1 = unzoomedLate.boxes[k];
+    const b2 = zoomedLate.boxes[k];
+    assert.ok(b1 && b2, `Missing box for ${k}`);
+    assert.equal(b2.coordSpace, 'camera_inverse_bbox');
+    const sceneDrift = Math.hypot(b2.centerScene[0] - b1.centerScene[0], b2.centerScene[1] - b1.centerScene[1]);
+    assert.ok(sceneDrift < 1.0, `Camera inverse failed to stabilize ${k}: sceneDrift=${sceneDrift}`);
   }
 
   assert.equal(v1.counterfactual.ok, true);
-  assert.ok(v1.counterfactual.probeCount >= (HAS_LOCAL_W0448 ? 2 : 1), `Expected counterfactual probes, got ${v1.counterfactual.probeCount}`);
+  assert.ok(v1.counterfactual.probeCount >= 2, `Expected >=2 counterfactual probes, got ${v1.counterfactual.probeCount}`);
   for (const p of v1.counterfactual.probes) {
     assert.equal(p.ok, true, `Counterfactual probe ${p.id} failed`);
     assert.equal(p.sceneByteIdentical, true);
@@ -353,35 +328,35 @@ test('Positive: V1 whitebox passes (5 hashes, recomputed events, 100% scanBindin
 });
 
 test('Positive: buildV2EvidencePack generates valid non-empty full/entity/pair/overlay PNG sheets and leak-free manifest.json', async () => {
-  if (existsSync(activePackOutDir)) {
-    await rm(activePackOutDir, { recursive: true, force: true });
+  if (existsSync(W0448_PACK_OUT_DIR)) {
+    await rm(W0448_PACK_OUT_DIR, { recursive: true, force: true });
   }
-  await mkdir(activePackOutDir, { recursive: true });
+  await mkdir(W0448_PACK_OUT_DIR, { recursive: true });
 
-  const pack = await buildV2EvidencePack(activePositiveProject, cachedW0448V1, activePackOutDir);
+  const pack = await buildV2EvidencePack(FROZEN_W0448_PROJECT, cachedW0448V1, W0448_PACK_OUT_DIR);
   assert.equal(pack.ok, true);
-  assert.ok(pack.counts.fullFrames >= (HAS_LOCAL_W0448 ? 10 : 4));
+  assert.ok(pack.counts.fullFrames >= 10);
   assert.ok(pack.counts.entitySheets >= 1);
   assert.ok(pack.counts.pairSheets >= 1);
-  assert.ok(pack.counts.overlayFrames >= (HAS_LOCAL_W0448 ? 10 : 4));
+  assert.ok(pack.counts.overlayFrames >= 10);
 
   // Verify full-contact-sheet.png, overlays/overlay-sheet.png, all full/fXXX.png, entities-sheet-*, pairs-sheet-*
-  assertValidPng(join(activePackOutDir, 'full-contact-sheet.png'));
-  assertValidPng(join(activePackOutDir, 'overlays/overlay-sheet.png'));
+  assertValidPng(join(W0448_PACK_OUT_DIR, 'full-contact-sheet.png'));
+  assertValidPng(join(W0448_PACK_OUT_DIR, 'overlays/overlay-sheet.png'));
   for (const rel of pack.manifest.evidence.fullOnly.frames) {
-    assertValidPng(join(activePackOutDir, rel));
+    assertValidPng(join(W0448_PACK_OUT_DIR, rel));
   }
   for (const sheet of pack.manifest.evidence.bindingGuided.entitySheets) {
     assert.ok(sheet.tileCount >= 1 && sheet.tileCount <= 9);
-    assertValidPng(join(activePackOutDir, sheet.path));
+    assertValidPng(join(W0448_PACK_OUT_DIR, sheet.path));
   }
   for (const sheet of pack.manifest.evidence.bindingGuided.pairSheets) {
     assert.ok(sheet.tileCount >= 1 && sheet.tileCount <= 9);
-    assertValidPng(join(activePackOutDir, sheet.path));
+    assertValidPng(join(W0448_PACK_OUT_DIR, sheet.path));
   }
 
   // Strict anti-circularity check on manifest.json: NO Scene.jsx code, NO rigPlan/relations/drivers/anchors/hashes!
-  const rawManifest = readFileSync(join(activePackOutDir, 'manifest.json'), 'utf8');
+  const rawManifest = readFileSync(join(W0448_PACK_OUT_DIR, 'manifest.json'), 'utf8');
   const parsed = JSON.parse(rawManifest);
   assert.equal(parsed.version, 'v2-visual-pack-v1');
   assert.ok(typeof parsed.brief?.brief === 'string' && parsed.brief.brief.length > 20);
@@ -402,7 +377,7 @@ test('Negative N1: V1 rejects tampered direction.json SHA-256 hash, tampered rig
   // N1a: Tamper direction.hashes.rigPlan
   const tmpA = await mkdtemp(join(tmpdir(), 'c2v-n1a-'));
   try {
-    await cp(activePositiveProject, tmpA, { recursive: true });
+    await cp(FROZEN_W0448_PROJECT, tmpA, { recursive: true });
     const dir = JSON.parse(readFileSync(join(tmpA, 'direction.json'), 'utf8'));
     dir.hashes.rigPlan = '0'.repeat(64);
     await writeFile(join(tmpA, 'direction.json'), JSON.stringify(dir), 'utf8');
@@ -418,7 +393,7 @@ test('Negative N1: V1 rejects tampered direction.json SHA-256 hash, tampered rig
   // N1b: Tamper compiledEvents receipt while keeping all 5 hashes completely intact
   const tmpB = await mkdtemp(join(tmpdir(), 'c2v-n1b-'));
   try {
-    await cp(activePositiveProject, tmpB, { recursive: true });
+    await cp(FROZEN_W0448_PROJECT, tmpB, { recursive: true });
     const dir = JSON.parse(readFileSync(join(tmpB, 'direction.json'), 'utf8'));
     const firstEv = Object.keys(dir.compiledEvents.events)[0];
     dir.compiledEvents.events[firstEv] += 7;
@@ -436,7 +411,7 @@ test('Negative N1: V1 rejects tampered direction.json SHA-256 hash, tampered rig
   // N1c: Tamper rig-compile.js on disk
   const tmpC = await mkdtemp(join(tmpdir(), 'c2v-n1c-'));
   try {
-    await cp(activePositiveProject, tmpC, { recursive: true });
+    await cp(FROZEN_W0448_PROJECT, tmpC, { recursive: true });
     const orig = readFileSync(join(tmpC, 'rig-compile.js'), 'utf8');
     await writeFile(join(tmpC, 'rig-compile.js'), orig + '\n// tampered\n', 'utf8');
 
@@ -713,7 +688,7 @@ test('Negative N4b: prepareL3RepairPacket escalates L2_relation critical/major d
     ],
   };
 
-  const packet = prepareL3RepairPacket(activePositiveProject, cachedW0448V1, mixedAudit);
+  const packet = prepareL3RepairPacket(FROZEN_W0448_PROJECT, cachedW0448V1, mixedAudit);
   assert.equal(packet.routingDecision, 'escalate_upstream');
   assert.equal(packet.hasEscalations, true);
   assert.equal(packet.canRepairInL3, false);
@@ -727,14 +702,14 @@ test('Negative N4b: prepareL3RepairPacket escalates L2_relation critical/major d
 
   // Pure L3 issue routes cleanly to repair_l3
   const l3OnlyAudit = { ...mixedAudit, issues: [mixedAudit.issues[1]] };
-  const l3Packet = prepareL3RepairPacket(activePositiveProject, cachedW0448V1, l3OnlyAudit);
+  const l3Packet = prepareL3RepairPacket(FROZEN_W0448_PROJECT, cachedW0448V1, l3OnlyAudit);
   assert.equal(l3Packet.routingDecision, 'repair_l3');
   assert.equal(l3Packet.canRepairInL3, true);
   assert.equal(l3Packet.escalated.length, 0);
 
   // Invalid V2 audit is rejected with V3_INVALID_V2_AUDIT
   assert.throws(
-    () => prepareL3RepairPacket(activePositiveProject, cachedW0448V1, { mode: 'full_only', verdict: 'fail', issues: [{}], bindingIdentityCheck: [] }),
+    () => prepareL3RepairPacket(FROZEN_W0448_PROJECT, cachedW0448V1, { mode: 'full_only', verdict: 'fail', issues: [{}], bindingIdentityCheck: [] }),
     err => err.code === 'V3_INVALID_V2_AUDIT'
   );
 });
@@ -815,8 +790,234 @@ test('Negative N4c: applyAndGateL3Edit rejects unauthorized direction.json/entry
 });
 
 // ============================================================================
+// P5: L2-Derived Active Morph / Resize Midpoint Frame Sampling
+// ============================================================================
+test('P5: selectVerificationFrames automatically samples L2 active resize/morph midpoint frames', () => {
+  const rigSpec = {
+    fps: 30,
+    frames: 180,
+    entities: [
+      { id: 'panel', rest: { w: 400, h: 400 }, x: 200, y: 300, visible: true },
+    ],
+    events: [
+      { id: 'ev_start', at: 5 },
+      { id: 'ev_b2', at: 95 },
+    ],
+    relations: [],
+    drivers: [
+      // Panel sits steady during beat 1 midpoint (f=44), then shrinks sharply during beat tail [72, 88] (mid=80)
+      {
+        id: 'drv_panel_h',
+        target: 'panel.h',
+        when: [0, 180],
+        keys: [
+          [0, 400, 'linear'],
+          [72, 400, 'linear'],
+          [88, 140, 'easeInOut'],
+          [179, 140, 'linear'],
+        ],
+      },
+    ],
+  };
+  const compiled = compileRig(rigSpec);
+  const direction = {
+    brief: { delivery: { width: 1920, height: 1080, fps: 30, frame_count: 180 } },
+    storyboard: {
+      beats: [
+        { id: 'b1', start: 0, end: 90 },
+        { id: 'b2', start: 90, end: 180 },
+      ],
+    },
+    rigPlan: rigSpec,
+  };
+  const frames = selectVerificationFrames(direction, compiled, { maxFrames: 8 });
+  assert.ok(frames.length <= 8);
+  assert.ok(
+    frames.some(f => f >= 76 && f <= 84),
+    `Expected selectVerificationFrames to include active-resize midpoint (~80), got [${frames.join(', ')}]`
+  );
+});
+
+// ============================================================================
+// N5: DOM Text Overlap, Container/Pill Border Clip, Opaque Occlusion & Clean ClipPath Negative
+// ============================================================================
+test('N5: V1 DOM text invariants reject overlap, border clip, and opaque occlusion, while passing clean clipPath & large numerals', async () => {
+  // N5a: Visible text-over-text overlap
+  const overlapDir = await writePackagedProjectToTemp(
+    createSyntheticRigProjectFiles({
+      sceneMutator: code =>
+        code.replace(
+          '{/* BADGE_BLOCK_END */}',
+          `{/* BADGE_BLOCK_END */}<g><text x="300" y="300" fill="#FFFFFF" fontSize="22">Primary Label Text</text><text x="305" y="302" fill="#FDB927" fontSize="22">Colliding Caption Text</text></g>`
+        ),
+    })
+  );
+  try {
+    const dom = await verifyV1Dom(overlapDir, { frames: [15] });
+    assert.equal(dom.ok, false);
+    assert.ok(dom.diagnostics.some(d => d.code === 'V1_DOM_TEXT_OVERLAP' && d.layer === 'L3_drawing'));
+  } finally {
+    await rm(overlapDir, { recursive: true, force: true });
+  }
+
+  // N5b: Pill right-border straddle + card bottom spill
+  const clipDir = await writePackagedProjectToTemp(
+    createSyntheticRigProjectFiles({
+      sceneMutator: code =>
+        code.replace(
+          '{/* BADGE_BLOCK_END */}',
+          `{/* BADGE_BLOCK_END */}<g><rect x="200" y="180" width="90" height="34" rx="17" fill="#0E2044" stroke="#FDB927" strokeWidth="2" /><text x="212" y="203" fill="#FFFFFF" fontSize="18">VERY LONG OVERFLOWING PILL LABEL</text></g>`
+        ),
+    })
+  );
+  try {
+    const dom = await verifyV1Dom(clipDir, { frames: [15] });
+    assert.equal(dom.ok, false);
+    assert.ok(dom.diagnostics.some(d => d.code === 'V1_DOM_TEXT_BORDER_CLIP' && d.layer === 'L3_drawing'));
+  } finally {
+    await rm(clipDir, { recursive: true, force: true });
+  }
+
+  // N5c: Later-painted opaque rect from another group covering earlier visible text
+  const occDir = await writePackagedProjectToTemp(
+    createSyntheticRigProjectFiles({
+      sceneMutator: code =>
+        code.replace(
+          '{/* BADGE_BLOCK_END */}',
+          `{/* BADGE_BLOCK_END */}<g><text x="260" y="360" fill="#FFFFFF" fontSize="26">Static Headline Covered By Moving Card</text></g><g><rect x="240" y="320" width="220" height="80" fill="#0E2044" stroke="#FDB927" strokeWidth="2" /></g>`
+        ),
+    })
+  );
+  try {
+    const dom = await verifyV1Dom(occDir, { frames: [15] });
+    assert.equal(dom.ok, false);
+    assert.ok(dom.diagnostics.some(d => d.code === 'V1_DOM_TEXT_OCCLUDED' && d.layer === 'L3_drawing'));
+  } finally {
+    await rm(occDir, { recursive: true, force: true });
+  }
+
+  // N5d (Zero False Positives): Clipped card via <clipPath> + large 148px numeral above subtitle MUST PASS
+  const cleanDir = await writePackagedProjectToTemp(
+    createSyntheticRigProjectFiles({
+      sceneMutator: code =>
+        code.replace(
+          '{/* BADGE_BLOCK_END */}',
+          `{/* BADGE_BLOCK_END */}
+          <defs><clipPath id="safe-card-clip"><rect x="200" y="180" width="160" height="80" rx="8" /></clipPath></defs>
+          <g>
+            <rect x="200" y="180" width="160" height="80" rx="8" fill="#0E2044" stroke="#FDB927" strokeWidth="2" />
+            <g clipPath="url(#safe-card-clip)">
+              <text x="216" y="216" fill="#FFFFFF" fontSize="18">Header Inside</text>
+              <text x="216" y="310" fill="#FDB927" fontSize="16">Safely Clipped Away</text>
+            </g>
+          </g>
+          <g>
+            <text x="640" y="222" textAnchor="end" fill="#FDB927" fontSize="148" fontWeight="900">4.4</text>
+            <text x="640" y="256" textAnchor="end" fill="#FFFFFF" fontSize="16" fontWeight="700">MODEL ESTIMATE</text>
+          </g>`
+        ),
+    })
+  );
+  try {
+    const dom = await verifyV1Dom(cleanDir, { frames: [15] });
+    assert.equal(dom.ok, true, `Expected clean clipPath & large numeral to pass, got: ${JSON.stringify(dom.diagnostics)}`);
+    assert.equal(dom.textLayoutIssues.length, 0);
+  } finally {
+    await rm(cleanDir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// P6 + N6: V1-B All-Frame Single-Frame Flicker Gate (Distinguishes Hard Cut vs Glitch)
+// ============================================================================
+test('P6 + N6: verifyV1RenderedVideo passes clean hard scene cuts and rejects single-frame corruption glitches', async () => {
+  const tmp = await mkdtemp(join(tmpdir(), 'c2v-v1b-flicker-test-'));
+  try {
+    const makeSolidPng = async (path, r, g, b) => {
+      // Tiny 64x36 uncompressed-ish PNG via ffmpeg color filter
+      execFf('ffmpeg', ['-y', '-f', 'lavfi', '-i', `color=c=0x${[r, g, b].map(v => v.toString(16).padStart(2, '0')).join('')}:s=64x36:d=0.04`, '-frames:v', '1', path]);
+    };
+    const navy = join(tmp, 'navy.png');
+    const gold = join(tmp, 'gold.png');
+    // Bundled Remotion ffmpeg omits lavfi, so build tiny 32x18 valid RGB PNGs directly in pure Node!
+    const { deflateSync } = await import('node:zlib');
+    const crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      crcTable[n] = c >>> 0;
+    }
+    const crc32 = buf => {
+      let c = 0xffffffff;
+      for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const chunk = (type, data) => {
+      const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
+      const t = Buffer.from(type, 'ascii');
+      const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+      return Buffer.concat([len, t, data, crc]);
+    };
+    const makePngBuf = (w, h, r, g, b) => {
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
+      ihdr[8] = 8; ihdr[9] = 2; // 8-bit RGB
+      const raw = Buffer.alloc(h * (1 + w * 3));
+      for (let y = 0; y < h; y++) {
+        const off = y * (1 + w * 3);
+        raw[off] = 0;
+        for (let x = 0; x < w; x++) {
+          raw[off + 1 + x * 3] = r;
+          raw[off + 1 + x * 3 + 1] = g;
+          raw[off + 1 + x * 3 + 2] = b;
+        }
+      }
+      return Buffer.concat([
+        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+        chunk('IHDR', ihdr),
+        chunk('IDAT', deflateSync(raw)),
+        chunk('IEND', Buffer.alloc(0)),
+      ]);
+    };
+    const navyBuf = makePngBuf(96, 54, 12, 24, 52);
+    const goldBuf = makePngBuf(96, 54, 245, 197, 66);
+
+    const cutDir = join(tmp, 'cut');
+    const glitchDir = join(tmp, 'glitch');
+    await mkdir(cutDir, { recursive: true });
+    await mkdir(glitchDir, { recursive: true });
+
+    // Clean hard cut: frames 1..7 navy, 8..15 gold
+    for (let i = 1; i <= 15; i++) {
+      await writeFile(join(cutDir, `f${String(i).padStart(4, '0')}.png`), i <= 7 ? navyBuf : goldBuf);
+    }
+    // Single-frame glitch: frames 1..7 navy, frame 8 gold glitch, frames 9..15 navy
+    for (let i = 1; i <= 15; i++) {
+      await writeFile(join(glitchDir, `f${String(i).padStart(4, '0')}.png`), i === 8 ? goldBuf : navyBuf);
+    }
+
+    const cutMp4 = join(tmp, 'cut.mp4');
+    const glitchMp4 = join(tmp, 'glitch.mp4');
+    execFf('ffmpeg', ['-y', '-framerate', '30', '-i', join(cutDir, 'f%04d.png'), '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '18', cutMp4]);
+    execFf('ffmpeg', ['-y', '-framerate', '30', '-i', join(glitchDir, 'f%04d.png'), '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '18', glitchMp4]);
+
+    const resCut = await verifyV1RenderedVideo(cutMp4, { fps: 30 });
+    assert.equal(resCut.ok, true, `Clean hard cut must pass flicker gate, got: ${JSON.stringify(resCut)}`);
+    assert.equal(resCut.flickerCount, 0);
+
+    const resGlitch = await verifyV1RenderedVideo(glitchMp4, { fps: 30 });
+    assert.equal(resGlitch.ok, false);
+    assert.equal(resGlitch.flickerCount, 1);
+    assert.equal(resGlitch.flickers[0].frame, 7);
+    assert.ok(resGlitch.diagnostics.some(d => d.code === 'V1B_VIDEO_FLICKER'));
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
 // Final Guard: Frozen W0448 v2-slim/project remained strictly read-only
 // ============================================================================
-test('Guard: baseline project is byte-for-byte unchanged after full verification suite', () => {
-  assert.deepEqual(hashTree(activePositiveProject), frozenBaselineHashes);
+test('Guard: frozen W0448 v2-slim/project is byte-for-byte unchanged after full verification suite', () => {
+  assert.deepEqual(hashTree(FROZEN_W0448_PROJECT), frozenBaselineHashes);
 });

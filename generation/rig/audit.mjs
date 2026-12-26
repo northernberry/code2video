@@ -6,6 +6,8 @@ const EDGE_MAP = {
   bottom: ['bottom'],
   left: ['left'],
   right: ['right'],
+  front: ['front'],
+  back: ['back'],
   topLeft: ['top', 'left'],
   topRight: ['top', 'right'],
   bottomLeft: ['bottom', 'left'],
@@ -30,7 +32,7 @@ export function constrainedEdges(rigSpec) {
       fromRef(r.target);
       fromRef(r.ref);
     } else if (r.type === 'span') {
-      add(r.entity, r.axis === 'y' ? ['top', 'bottom'] : ['left', 'right']);
+      add(r.entity, r.axis === 'y' ? ['top', 'bottom'] : r.axis === 'z' ? ['front', 'back'] : ['left', 'right']);
       fromRef(r.startAnchor);
       fromRef(r.endAnchor);
     }
@@ -60,12 +62,19 @@ export function auditRestMargins(rigSpec, measuredBBoxes, { maxRelError = 0.03, 
       violations.push({ entity: eid, edge: [...edges].sort().join(','), reason: 'missing-bbox' });
       continue;
     }
+    const rd = spec?.rest?.d ?? 0;
     const expected = box.origin === 'center'
-      ? { left: -rw / 2, right: rw / 2, top: -rh / 2, bottom: rh / 2 }
-      : { left: 0, right: rw, top: 0, bottom: rh };
-    const actual = { left: box.x, right: box.x + box.width, top: box.y, bottom: box.y + box.height };
+      ? { left: -rw / 2, right: rw / 2, top: -rh / 2, bottom: rh / 2, back: -rd / 2, front: rd / 2 }
+      : { left: 0, right: rw, top: 0, bottom: rh, back: 0, front: rd };
+    const hasDepthBox = Number.isFinite(box.z) && Number.isFinite(box.depth);
+    const actual = {
+      left: box.x, right: box.x + box.width,
+      top: box.y, bottom: box.y + box.height,
+      ...(hasDepthBox ? { back: box.z, front: box.z + box.depth } : {}),
+    };
     for (const edge of edges) {
-      const dim = (edge === 'left' || edge === 'right') ? rw : rh;
+      if ((edge === 'front' || edge === 'back') && !hasDepthBox) continue;
+      const dim = (edge === 'left' || edge === 'right') ? rw : (edge === 'front' || edge === 'back') ? rd : rh;
       const tol = Math.max(maxPxError, dim * maxRelError);
       const gapPx = Math.abs(actual[edge] - expected[edge]);
       if (gapPx > tol) {
@@ -187,6 +196,7 @@ export function summarizeRigForWriter(rigSpec, compiledRig = null) {
       L1: r.L1,
       L2: r.L2,
       bend: r.bend ?? 'cw',
+      ...(r.plane ? { plane: r.plane } : {}),
       when,
     });
     (reachWindowsByLimb.get(r.limb) ?? reachWindowsByLimb.set(r.limb, []).get(r.limb)).push(when);
@@ -260,8 +270,14 @@ export function summarizeRigForWriter(rigSpec, compiledRig = null) {
           if (member !== e.id) extracted.add(member);
         }
       }
-      const rest = e.rest ? { w: e.rest.w ?? 0, h: e.rest.h ?? 0 } : { w: 0, h: 0 };
-      const isPoint = Boolean(e.point || (rest.w === 0 && rest.h === 0));
+      const rest = e.rest
+        ? {
+            w: e.rest.w ?? 0,
+            h: e.rest.h ?? 0,
+            ...(e.rest.d > 0 ? { d: e.rest.d } : {}),
+          }
+        : { w: 0, h: 0 };
+      const isPoint = Boolean(e.point || (rest.w === 0 && rest.h === 0 && !(rest.d > 0)));
       const ikWindows = reachWindowsByLimb.get(e.id);
       return {
         id: e.id,
@@ -293,5 +309,14 @@ export function summarizeRigForWriter(rigSpec, compiledRig = null) {
     attachLayers,
     constrainedEdges: constrained,
     stateChanges,
+    ...(rigSpec.camera
+      ? {
+          camera: {
+            declarative: true,
+            fov: rigSpec.camera.fov ?? 38,
+            keepInFrame: [...(rigSpec.camera.keepInFrame ?? [])],
+          },
+        }
+      : {}),
   };
 }

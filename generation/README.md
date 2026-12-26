@@ -1,6 +1,6 @@
 # 生成端 G0–G2｜独立首稿
 
-参考 [方法总览](../docs/method-overview.md)。本目录同时包含最新三层关系生成与验证管线 `generation/rig/`（见根 [README](../README.md)）以及早期离线首稿原型 `draft.mjs`。离线请求、计划校验、关系计算和 Remotion 源文件打包可独立运行。**没有内置推理或付费调用**；gears 是人工写好的演示响应，不能据此估计真实作者的创作质量。所有命令从仓库根目录执行，沿用已有 Node 和依赖。不要在工作机渲染未审代码。
+参考 [方法总览](../docs/method-overview.md)。本目录包含最新三层统一 2D/3D 关系生成、双向音轨与音画验证管线 `generation/rig/`（见根 [README](../README.md)）以及早期离线首稿原型 `draft.mjs`。离线请求、计划校验、关系计算和 Remotion 源文件打包可独立运行。**没有内置推理或付费调用**；gears 是人工写好的演示响应，不能据此估计真实作者的创作质量。所有命令从仓库根目录执行，沿用已有 Node 和依赖。不要在工作机渲染未审代码。
 
 ~~~sh
 node generation/draft.mjs request generation/gears/brief.json

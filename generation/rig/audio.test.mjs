@@ -22,7 +22,10 @@ import {
   CANONICAL_SAMPLE_RATE,
   decodeWavPcm16,
   encodeStereoWav16,
+  measureCanonicalWav,
   resolveAudioManifest,
+  resolveKokoroConfig,
+  synthesizeKokoroOnnxWav,
 } from './audio-assets.mjs';
 import {
   assertNoHandDeclaredAudioEvents,
@@ -913,4 +916,60 @@ test('N11: V1 integrity rejects silent-downgrade attack and distinguishes audio 
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
+});
+
+test('P6 + N12: Offline Kokoro ONNX neural TTS (zh/en + speed scaling + auto-select) and explicit missing-model rejection', () => {
+  const fx = buildBidirectionalAudioFixture({ ttsMode: 'mock_speech_tone' });
+
+  // Negative N12 (always runs): explicit ttsMode='kokoro_onnx' with missing model dir MUST throw C2V_AUDIO_TTS_UNAVAILABLE
+  assert.throws(
+    () =>
+      resolveAudioManifest(fx.brief, fx.storyboard, {
+        ttsMode: 'kokoro_onnx',
+        kokoroModelDir: '/nonexistent/c2v-missing-kokoro-model',
+      }),
+    err => err.code === 'C2V_AUDIO_TTS_UNAVAILABLE'
+  );
+
+  // Positive P6 (runs whenever offline Kokoro model + sherpa-onnx venv are installed locally/on ECS)
+  const cfg = resolveKokoroConfig();
+  if (!cfg.available) return;
+
+  const zh1 = synthesizeKokoroOnnxWav('旁白落下，闸门才抬起。', { language: 'zh', rateFactor: 1.0 });
+  const zhFast = synthesizeKokoroOnnxWav('旁白落下，闸门才抬起。', { language: 'zh', rateFactor: 1.25 });
+  const en1 = synthesizeKokoroOnnxWav('In 65 games, 7.0 points, 35.1% from three, +47 net rating, 2015 MVP.', {
+    language: 'en',
+    rateFactor: 1.0,
+  });
+
+  const mZh1 = measureCanonicalWav(zh1.wav, 30);
+  const mZhFast = measureCanonicalWav(zhFast.wav, 30);
+  const mEn1 = measureCanonicalWav(en1.wav, 30);
+
+  assert.equal(zh1.provenance.provider, 'kokoro_onnx');
+  assert.equal(zh1.provenance.voice, 'zf_001');
+  assert.equal(zh1.provenance.lexiconMode, 'zh_en');
+  assert.ok(zh1.provenance.ruleFstsUsed.includes('number-zh.fst'));
+  assert.equal(en1.provenance.voice, 'af_maple');
+  assert.equal(en1.provenance.lexiconMode, 'en_only');
+  assert.deepEqual(en1.provenance.ruleFstsUsed, []);
+  assert.equal(mZh1.sampleRate, CANONICAL_SAMPLE_RATE);
+  assert.equal(mZh1.channels, 2);
+  assert.equal(mEn1.sampleRate, CANONICAL_SAMPLE_RATE);
+  assert.equal(mEn1.channels, 2);
+  assert.ok(mZh1.activeRmsDbfs > -40, `Expected audible Kokoro zh RMS, got ${mZh1.activeRmsDbfs}`);
+  assert.ok(mEn1.activeRmsDbfs > -40, `Expected audible Kokoro en RMS, got ${mEn1.activeRmsDbfs}`);
+  assert.ok(
+    mEn1.durationSec >= 3.5,
+    `Expected full English-with-numbers duration >= 3.5s (no dropped OOV tokens), got ${mEn1.durationSec}s`
+  );
+  assert.ok(
+    mZhFast.durationSec < mZh1.durationSec,
+    `Expected speed=1.25 (${mZhFast.durationSec}s) shorter than speed=1.0 (${mZh1.durationSec}s)`
+  );
+
+  // Auto mode (ttsMode: null) automatically picks kokoro_onnx when installed
+  const autoRes = resolveAudioManifest(fx.brief, fx.storyboard, { ttsMode: null });
+  const narAsset = autoRes.manifest.assets.nar_vo1;
+  assert.equal(narAsset.provenance.provider, 'kokoro_onnx');
 });

@@ -2,18 +2,26 @@
 // Zero new npm deps, zero LLM API calls: uses Playwright Chromium (page.screenshot + HTML <canvas>).
 // Strictly isolates manifest.json from Scene.jsx and rigPlan math formulas.
 
+import { bundle } from '@remotion/bundler';
+import { openBrowser, renderMedia, selectComposition } from '@remotion/renderer';
 import { chromium } from 'playwright-core';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { readJSON } from '../../../src/contracts.mjs';
 import { publicAuthorBrief } from '../../../src/author.mjs';
+import { execFf } from '../../../src/ffbin.mjs';
+import { probeMedia } from '../../../src/media.mjs';
 import { compileRig } from '../compile.mjs';
+import { classifyRigEvents } from '../audio.mjs';
 import { extractStoryboardIdentities } from '../storyboard.mjs';
 import { scanBindings } from '../../../scripts/relation-probe/binding/scan.mjs';
 import {
+  extractTemporalContext,
   openProjectCaptureSession,
+  repoWebpackOverride,
   resolveChromePath,
   selectVerificationFrames,
+  verifyV1Temporal,
 } from './v1-whitebox.mjs';
 
 const TIME_EXPR_RE = /^([A-Za-z][A-Za-z0-9_-]{0,63}(?:\.[A-Za-z][A-Za-z0-9_-]{0,63})?)(?:\+(\d+))?$/;
@@ -278,9 +286,287 @@ async function renderGridSheetOnCanvas(canvasPage, frameDataUrls, tiles, options
 }
 
 // ============================================================================
+// V2-AV: Lightweight Preview Renderer & Source-Blind Audiovisual Clip Slicer
+// ============================================================================
+export async function renderPreviewVideo(
+  projectDir,
+  outMp4Path,
+  { scale = 0.5, crf = 22, audioBitrate = '192k', chromePath } = {}
+) {
+  const project = readJSON(join(projectDir, 'project.json'));
+  mkdirSync(dirname(outMp4Path), { recursive: true });
+  const serveUrl = await bundle({
+    entryPoint: join(projectDir, project.entry),
+    publicDir: project.publicDir ? join(projectDir, project.publicDir) : null,
+    webpackOverride: repoWebpackOverride,
+  });
+  const puppeteerInstance = await openBrowser('chrome', {
+    browserExecutable: resolveChromePath(chromePath),
+    chromiumOptions: { gl: 'angle', enableMultiProcessOnLinux: false },
+  });
+  try {
+    const composition = await selectComposition({
+      serveUrl,
+      id: project.composition,
+      puppeteerInstance,
+    });
+    await renderMedia({
+      composition,
+      serveUrl,
+      codec: 'h264',
+      crf,
+      scale,
+      pixelFormat: 'yuv420p',
+      imageFormat: 'png',
+      audioCodec: 'aac',
+      audioBitrate,
+      concurrency: 1,
+      offthreadVideoThreads: 1,
+      disallowParallelEncoding: true,
+      outputLocation: outMp4Path,
+      puppeteerInstance,
+    });
+  } finally {
+    await puppeteerInstance.close({ silent: true });
+  }
+  return outMp4Path;
+}
+
+function sanitizeClipSlug(str) {
+  return String(str || 'clip').replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 48);
+}
+
+export function sliceV2AudiovisualClips(
+  mediaPath,
+  direction,
+  compiled,
+  outDir,
+  { temporalReport = null, maxBeatClipSec = 6.5, clipWidth = 960, clipHeight = 540 } = {}
+) {
+  const absMedia = resolve(mediaPath);
+  if (!existsSync(absMedia)) {
+    throw new Error(`V2_AV_MEDIA_MISSING: Cannot slice clips from missing media file: ${absMedia}`);
+  }
+  const probe = probeMedia(absMedia);
+  const streams = Array.isArray(probe?.streams) ? probe.streams : [];
+  const hasAudio = streams.some(s => s.codec_type === 'audio');
+  const fps = compiled?.fps ?? direction?.brief?.delivery?.fps ?? 30;
+  const totalFrames = compiled?.frames ?? direction?.brief?.delivery?.frame_count ?? 1;
+  const totalSec = totalFrames / fps;
+
+  mkdirSync(join(outDir, 'clips'), { recursive: true });
+
+  const specs = [];
+  // 1. Contiguous beat clips covering 100% of the timeline (sub-split long beats cleanly <= maxBeatClipSec)
+  for (const beat of direction?.storyboard?.beats ?? []) {
+    const bStart = Math.max(0, beat.start ?? 0);
+    const bEnd = Math.min(totalFrames, beat.end ?? totalFrames);
+    if (bEnd <= bStart) continue;
+    const durSec = (bEnd - bStart) / fps;
+    const parts = Math.max(1, Math.ceil(durSec / maxBeatClipSec));
+    for (let p = 0; p < parts; p++) {
+      const f0 = Math.round(bStart + ((bEnd - bStart) * p) / parts);
+      const f1 = Math.round(bStart + ((bEnd - bStart) * (p + 1)) / parts);
+      if (f1 <= f0) continue;
+      const suffix = parts > 1 ? `-p${p + 1}` : '';
+      const id = `beat_${sanitizeClipSlug(beat.id)}${suffix}`;
+      specs.push({
+        id,
+        kind: 'beat',
+        relPath: `clips/${id}.mp4`,
+        beatId: beat.id,
+        startFrame: f0,
+        endFrame: f1,
+        label: `Beat ${beat.id}${parts > 1 ? ` part ${p + 1}/${parts}` : ''}`,
+      });
+    }
+  }
+
+  // 2. Focus clips around dynamic rig events + temporal anomaly windows (deduplicated, neutral source-blind labels!)
+  const focusCandidates = [];
+  if (direction?.rigPlan && compiled?.events) {
+    const { dynamicEvents } = classifyRigEvents(direction.rigPlan);
+    for (const evId of dynamicEvents) {
+      const f = compiled.events[evId];
+      if (!Number.isInteger(f)) continue;
+      focusCandidates.push({
+        centerFrame: f,
+        startFrame: Math.max(0, f - Math.round(fps * 1.0)),
+        endFrame: Math.min(totalFrames, f + Math.round(fps * 1.5)),
+      });
+    }
+  }
+  if (temporalReport) {
+    for (const cl of temporalReport.stepJitterClusters ?? []) {
+      focusCandidates.push({
+        centerFrame: Math.round((cl.startFrame + cl.endFrame) / 2),
+        startFrame: Math.max(0, cl.startFrame - Math.round(fps * 0.5)),
+        endFrame: Math.min(totalFrames, cl.endFrame + Math.round(fps * 0.5)),
+      });
+    }
+    for (const fl of (temporalReport.flickers ?? []).slice(0, 2)) {
+      focusCandidates.push({
+        centerFrame: fl.frame,
+        startFrame: Math.max(0, fl.frame - Math.round(fps * 0.75)),
+        endFrame: Math.min(totalFrames, fl.frame + Math.round(fps * 0.75)),
+      });
+    }
+    for (const st of (temporalReport.undeclaredStepFrames ?? []).slice(0, 2)) {
+      focusCandidates.push({
+        centerFrame: st.frame,
+        startFrame: Math.max(0, st.frame - Math.round(fps * 0.75)),
+        endFrame: Math.min(totalFrames, st.frame + Math.round(fps * 0.75)),
+      });
+    }
+  }
+
+  const keptCenters = [];
+  let focusIdx = 0;
+  for (const cand of focusCandidates) {
+    if (keptCenters.some(c => Math.abs(c - cand.centerFrame) <= Math.round(fps * 0.75))) continue;
+    keptCenters.push(cand.centerFrame);
+    focusIdx++;
+    const id = `focus_${padTwo(focusIdx)}`;
+    const beat = (direction?.storyboard?.beats ?? []).find(b => cand.centerFrame >= b.start && cand.centerFrame < b.end);
+    specs.push({
+      id,
+      kind: 'focus',
+      relPath: `clips/${id}.mp4`,
+      beatId: beat?.id ?? null,
+      startFrame: cand.startFrame,
+      endFrame: cand.endFrame,
+      label: `Focus window ${focusIdx} (f${cand.startFrame}-f${cand.endFrame})`,
+    });
+  }
+
+  const clips = [];
+  for (const s of specs) {
+    const startSec = Math.max(0, s.startFrame / fps);
+    const endSec = Math.min(totalSec, s.endFrame / fps);
+    const durSec = Math.max(1 / fps, endSec - startSec);
+    const outFile = join(outDir, s.relPath);
+    const args = [
+      '-y',
+      '-v',
+      'error',
+      '-ss',
+      startSec.toFixed(4),
+      '-i',
+      absMedia,
+      '-t',
+      durSec.toFixed(4),
+      '-vf',
+      `scale=${clipWidth}:${clipHeight}`,
+      '-c:v',
+      'libx264',
+      '-crf',
+      '22',
+      '-pix_fmt',
+      'yuv420p',
+      '-movflags',
+      '+faststart',
+    ];
+    if (hasAudio) {
+      args.push('-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2');
+    } else {
+      args.push('-an');
+    }
+    args.push(outFile);
+    execFf('ffmpeg', args, { timeout: 60000 });
+    clips.push({
+      id: s.id,
+      kind: s.kind,
+      path: s.relPath,
+      beatId: s.beatId,
+      startFrame: s.startFrame,
+      endFrame: s.endFrame,
+      startSec: +startSec.toFixed(3),
+      endSec: +endSec.toFixed(3),
+      hasAudio,
+      label: s.label,
+    });
+  }
+  return clips;
+}
+
+export function buildV2AudiovisualPackFromMedia(
+  projectDir,
+  mediaPath,
+  outDir,
+  { temporalReport = null, maxBeatClipSec = 6.5, clipWidth = 960, clipHeight = 540 } = {}
+) {
+  const direction = readJSON(join(projectDir, 'direction.json'));
+  const compiled = compileRig(direction.rigPlan);
+  const identities = extractStoryboardIdentities(direction.storyboard);
+  mkdirSync(outDir, { recursive: true });
+
+  const clips = sliceV2AudiovisualClips(mediaPath, direction, compiled, outDir, {
+    temporalReport,
+    maxBeatClipSec,
+    clipWidth,
+    clipHeight,
+  });
+
+  const manifestPath = join(outDir, 'manifest.json');
+  let manifest;
+  if (existsSync(manifestPath)) {
+    manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    manifest.version = 'v2-visual-pack-v2';
+    manifest.evidence = manifest.evidence ?? {};
+    manifest.evidence.avGuided = {
+      ...(manifest.evidence.bindingGuided ?? {}),
+      clips,
+      declaredIdentities: {
+        entities: [...identities.entities],
+        parts: [...identities.parts],
+      },
+    };
+  } else {
+    manifest = {
+      version: 'v2-visual-pack-v2',
+      brief: publicAuthorBrief(direction.brief),
+      clock: { fps: compiled.fps, frames: compiled.frames },
+      stage: { width: direction.brief.delivery.width, height: direction.brief.delivery.height },
+      beats: direction.storyboard.beats.map(b => ({
+        id: b.id,
+        start: b.start,
+        end: b.end,
+        copy: b.copy,
+        present: [...b.present],
+      })),
+      sampledFrames: [],
+      evidence: {
+        avGuided: {
+          clips,
+          declaredIdentities: {
+            entities: [...identities.entities],
+            parts: [...identities.parts],
+          },
+        },
+      },
+    };
+  }
+
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+  return { ok: true, outDir, manifestPath, manifest, clipCount: clips.length };
+}
+
+// ============================================================================
 // V2 Visual Evidence Pack Builder
 // ============================================================================
-export async function buildV2EvidencePack(projectDir, v1Result, outDir, { frames = null, chromePath } = {}) {
+export async function buildV2EvidencePack(
+  projectDir,
+  v1Result,
+  outDir,
+  {
+    frames = null,
+    chromePath,
+    mediaPath = null,
+    renderPreview = false,
+    temporalReport = null,
+    maxBeatClipSec = 6.5,
+  } = {}
+) {
   const direction = v1Result?.integrity?.direction ?? readJSON(join(projectDir, 'direction.json'));
   const compiled = v1Result?.integrity?.compiled ?? compileRig(direction.rigPlan);
   const identities = extractStoryboardIdentities(direction.storyboard);
@@ -546,10 +832,43 @@ export async function buildV2EvidencePack(projectDir, v1Result, outDir, { frames
       });
       writeFileSync(join(outDir, 'overlays/overlay-sheet.png'), overlayBuf);
 
-      // 5. Anti-circularity manifest.json: ONLY public brief, beat time windows, and image paths.
+      // 5. Optional V2-AV short-clip slicing (from provided mediaPath or rendered 540p preview MP4)
+      let resolvedMediaPath = mediaPath;
+      let resolvedTemporal = temporalReport ?? v1Result?.videoCheck ?? null;
+      if (!resolvedMediaPath && renderPreview) {
+        resolvedMediaPath = join(outDir, 'preview.mp4');
+        await renderPreviewVideo(projectDir, resolvedMediaPath, { chromePath });
+        if (!resolvedTemporal) {
+          const temporalCtx = extractTemporalContext(direction, compiled);
+          resolvedTemporal = await verifyV1Temporal(resolvedMediaPath, {
+            fps: clock.fps,
+            declaredFrames: temporalCtx.declaredFrames,
+            declaredEventFrames: temporalCtx.declaredEventFrames,
+            dynamicAvEvents: temporalCtx.dynamicAvEvents,
+          });
+        }
+      }
+      const avClips = resolvedMediaPath
+        ? sliceV2AudiovisualClips(resolvedMediaPath, direction, compiled, outDir, {
+            temporalReport: resolvedTemporal,
+            maxBeatClipSec,
+          })
+        : null;
+
+      // 6. Anti-circularity manifest.json: ONLY public brief, beat time windows, and image/clip paths.
       // STRICTLY NO Scene.jsx source code and NO rigPlan mathematical definitions/formulas!
+      const bindingGuided = {
+        contactSheet: 'full-contact-sheet.png',
+        entitySheets,
+        pairSheets,
+        overlaySheet: 'overlays/overlay-sheet.png',
+        declaredIdentities: {
+          entities: [...identities.entities],
+          parts: [...identities.parts],
+        },
+      };
       const manifest = {
-        version: 'v2-visual-pack-v1',
+        version: avClips ? 'v2-visual-pack-v2' : 'v2-visual-pack-v1',
         brief: publicAuthorBrief(direction.brief),
         clock,
         stage,
@@ -566,16 +885,8 @@ export async function buildV2EvidencePack(projectDir, v1Result, outDir, { frames
             contactSheet: 'full-contact-sheet.png',
             frames: fullEntries.map(e => e.fullImage),
           },
-          bindingGuided: {
-            contactSheet: 'full-contact-sheet.png',
-            entitySheets,
-            pairSheets,
-            overlaySheet: 'overlays/overlay-sheet.png',
-            declaredIdentities: {
-              entities: [...identities.entities],
-              parts: [...identities.parts],
-            },
-          },
+          bindingGuided,
+          ...(avClips ? { avGuided: { ...bindingGuided, clips: avClips } } : {}),
         },
       };
       writeFileSync(join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
@@ -585,6 +896,7 @@ export async function buildV2EvidencePack(projectDir, v1Result, outDir, { frames
         outDir,
         manifestPath: join(outDir, 'manifest.json'),
         manifest,
+        ...(resolvedTemporal ? { temporalReport: resolvedTemporal } : {}),
         counts: {
           fullFrames: fullEntries.length,
           entityCrops: entityCropTiles.length,
@@ -592,6 +904,7 @@ export async function buildV2EvidencePack(projectDir, v1Result, outDir, { frames
           pairCrops: chosenPairTiles.length,
           pairSheets: pairSheets.length,
           overlayFrames: overlayTiles.length,
+          avClips: avClips ? avClips.length : 0,
         },
       };
     } finally {
@@ -606,7 +919,7 @@ export async function buildV2EvidencePack(projectDir, v1Result, outDir, { frames
 // V2 Blind Visual Audit JSON Validator
 // ============================================================================
 export const V2_AUDIT_ENUMS = Object.freeze({
-  mode: ['full_only', 'binding_guided'],
+  mode: ['full_only', 'binding_guided', 'av_guided'],
   verdict: ['pass', 'fail', 'needs_review'],
   severity: ['critical', 'major', 'minor'],
   category: [
@@ -617,14 +930,17 @@ export const V2_AUDIT_ENUMS = Object.freeze({
     'occlusion',
     'continuity',
     'typography_loop',
+    'motion_continuity',
+    'av_sync',
   ],
   sourceAuthority: ['brief', 'visual_coherence', 'author_commitment'],
-  suspectedLayer: ['L3_drawing', 'L2_relation', 'L1_event', 'binding_only', 'unknown'],
+  suspectedLayer: ['L3_drawing', 'L2_relation', 'L2_audio', 'L1_event', 'binding_only', 'unknown'],
   bindingStatus: ['confirmed', 'binding_mismatch', 'unclear'],
 });
 
 const VAGUE_TARGET_IDS = new Set(['all', 'everything', 'scene', 'video', 'whole', 'general', 'unknown', 'n/a', 'none']);
 const IMAGE_PATH_RE = /\.(png|jpe?g|webp)$/i;
+const CLIP_PATH_RE = /\.(mp4|webm|mov)$/i;
 
 export function validateVisualAudit(report, { manifest = null } = {}) {
   const errors = [];
@@ -649,11 +965,17 @@ export function validateVisualAudit(report, { manifest = null } = {}) {
   if (!Array.isArray(report.bindingIdentityCheck)) {
     fail('bindingIdentityCheck', 'V2_AUDIT_MISSING_FIELD', 'bindingIdentityCheck must be an array');
   } else {
-    if (report.mode === 'binding_guided' && report.bindingIdentityCheck.length === 0) {
+    const manifestHasOverlay = Boolean(
+      manifest && (manifest.evidence?.bindingGuided?.overlaySheet || manifest.evidence?.avGuided?.overlaySheet)
+    );
+    if (
+      (report.mode === 'binding_guided' || (report.mode === 'av_guided' && manifestHasOverlay)) &&
+      report.bindingIdentityCheck.length === 0
+    ) {
       fail(
         'bindingIdentityCheck',
         'V2_AUDIT_EMPTY_BINDING_CHECK',
-        'binding_guided mode requires non-empty bindingIdentityCheck[] verified against overlays/overlay-sheet.png'
+        `${report.mode} mode requires non-empty bindingIdentityCheck[] verified against overlays/overlay-sheet.png`
       );
     }
     report.bindingIdentityCheck.forEach((entry, idx) => {
@@ -693,6 +1015,9 @@ export function validateVisualAudit(report, { manifest = null } = {}) {
         ...(manifest.evidence?.bindingGuided?.entitySheets ?? []).map(s => s.path),
         ...(manifest.evidence?.bindingGuided?.pairSheets ?? []).map(s => s.path),
       ].filter(Boolean))
+    : null;
+  const knownClips = manifest
+    ? new Set((manifest.evidence?.avGuided?.clips ?? []).map(c => c.path).filter(Boolean))
     : null;
 
   let hasBlockingIssue = false;
@@ -750,18 +1075,59 @@ export function validateVisualAudit(report, { manifest = null } = {}) {
         );
       }
 
-      if (typeof issue.evidenceImage !== 'string' || !IMAGE_PATH_RE.test(issue.evidenceImage.trim())) {
+      const hasImg = typeof issue.evidenceImage === 'string' && issue.evidenceImage.trim().length > 0;
+      const hasClip = typeof issue.evidenceClip === 'string' && issue.evidenceClip.trim().length > 0;
+      if (!hasImg && !hasClip) {
         fail(
           `${p}.evidenceImage`,
           'V2_AUDIT_UNLOCATED_ISSUE',
-          'Issue requires concrete evidenceImage path ending in .png/.jpg/.webp'
+          'Issue requires concrete evidenceImage (.png/.jpg/.webp) or evidenceClip (.mp4/.webm/.mov)'
         );
-      } else if (knownImages && !knownImages.has(issue.evidenceImage.trim())) {
-        fail(
-          `${p}.evidenceImage`,
-          'V2_AUDIT_UNKNOWN_IMAGE',
-          `evidenceImage "${issue.evidenceImage}" is not listed in pack manifest`
-        );
+      } else {
+        if (hasImg) {
+          if (!IMAGE_PATH_RE.test(issue.evidenceImage.trim())) {
+            fail(
+              `${p}.evidenceImage`,
+              'V2_AUDIT_UNLOCATED_ISSUE',
+              'evidenceImage must end in .png/.jpg/.webp'
+            );
+          } else if (knownImages && !knownImages.has(issue.evidenceImage.trim())) {
+            fail(
+              `${p}.evidenceImage`,
+              'V2_AUDIT_UNKNOWN_IMAGE',
+              `evidenceImage "${issue.evidenceImage}" is not listed in pack manifest`
+            );
+          }
+        }
+        if (hasClip) {
+          if (!CLIP_PATH_RE.test(issue.evidenceClip.trim())) {
+            fail(
+              `${p}.evidenceClip`,
+              'V2_AUDIT_UNLOCATED_ISSUE',
+              'evidenceClip must end in .mp4/.webm/.mov'
+            );
+          } else if (knownClips && !knownClips.has(issue.evidenceClip.trim())) {
+            fail(
+              `${p}.evidenceClip`,
+              'V2_AUDIT_UNKNOWN_CLIP',
+              `evidenceClip "${issue.evidenceClip}" is not listed in pack manifest`
+            );
+          }
+        }
+      }
+      if (issue.timeRangeSec !== undefined) {
+        if (
+          !Array.isArray(issue.timeRangeSec) ||
+          issue.timeRangeSec.length !== 2 ||
+          !issue.timeRangeSec.every(v => typeof v === 'number' && Number.isFinite(v) && v >= 0) ||
+          issue.timeRangeSec[0] > issue.timeRangeSec[1]
+        ) {
+          fail(
+            `${p}.timeRangeSec`,
+            'V2_AUDIT_UNLOCATED_ISSUE',
+            'timeRangeSec must be a 2-number [startSec, endSec] tuple with 0 <= startSec <= endSec'
+          );
+        }
       }
 
       if (typeof issue.observation !== 'string' || issue.observation.trim().length < 8) {

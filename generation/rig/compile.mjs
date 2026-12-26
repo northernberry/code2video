@@ -1,25 +1,29 @@
-// Deterministic 2D relation compiler & solver.
-// Compiles entities, drivers, events, and 5 orthogonal relations (attach, align, span, couple, reach)
+// Deterministic 2D/3D relation compiler & solver (R^3 x SO(3), exact R^2 x SO(2) subspace when z=d=rotX=rotY=0).
+// Compiles entities, optional declarative camera, drivers, events, and 5 orthogonal relations (attach, align, span, couple, reach)
 // in a deterministic forward pass (with same-frame event fixed-point convergence) into an O(1) seekable frame table.
 
 const ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}(?:\.[A-Za-z][A-Za-z0-9_-]{0,63})?$/;
 const TRACE_ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const TIME_EXPR_RE = /^([A-Za-z][A-Za-z0-9_-]{0,63}(?:\.[A-Za-z][A-Za-z0-9_-]{0,63})?)(?:\+(\d+))?$/;
 const STD_ANCHORS = {
-  topLeft: [0, 0], top: [0.5, 0], topRight: [1, 0],
-  left: [0, 0.5], center: [0.5, 0.5], right: [1, 0.5],
-  bottomLeft: [0, 1], bottom: [0.5, 1], bottomRight: [1, 1],
+  topLeft: [0, 0, 0.5], top: [0.5, 0, 0.5], topRight: [1, 0, 0.5],
+  left: [0, 0.5, 0.5], center: [0.5, 0.5, 0.5], right: [1, 0.5, 0.5],
+  bottomLeft: [0, 1, 0.5], bottom: [0.5, 1, 0.5], bottomRight: [1, 1, 0.5],
+  front: [0.5, 0.5, 1], back: [0.5, 0.5, 0],
 };
-const PROPS = new Set(['x', 'y', 'w', 'h', 'rotation']);
+const PROPS = new Set(['x', 'y', 'z', 'w', 'h', 'd', 'rotation', 'rotX', 'rotY']);
+const CAM_PROPS = new Set(['position.x', 'position.y', 'position.z', 'target.x', 'target.y', 'target.z', 'fov']);
 const ATTACH_MODES = new Set(['rigid', 'pin']);
 const ATTACH_LAYERS = new Set(['front', 'behind']);
 const ALIGN_MODES = new Set(['exact', 'min', 'max']);
-const ALIGN_AXES = new Set(['x', 'y', 'xy']);
+const ALIGN_AXES = new Set(['x', 'y', 'z', 'xy', 'xz', 'yz', 'xyz']);
 const SPAN_MODES = new Set(['exact', 'compress', 'stretch']);
+const SPAN_AXES = new Set(['x', 'y', 'z']);
 const SPAN_SIDES = new Set(['start', 'end']);
 const SPAN_CROSS = new Set(['center', 'start', 'end']);
 const REACH_BENDS = new Set(['cw', 'ccw', 'down', 'up']);
-const CONTACT_AXES = new Set(['x', 'y', 'xy']);
+const REACH_PLANES = new Set(['xy', 'xz', 'yz', 'vertical3d']);
+const CONTACT_AXES = new Set(['x', 'y', 'z', 'xy', 'xz', 'yz', 'xyz']);
 const EASINGS = new Set(['linear', 'easeIn', 'easeOut', 'easeInOut']);
 const EPS = 1e-6;
 
@@ -40,62 +44,179 @@ function parseRef(ref, entities) {
   return { entity, member };
 }
 
-function localAnchor(entSpec, name, w, h) {
+function localAnchor(entSpec, name, w, h, d = 0) {
   if (Object.hasOwn(STD_ANCHORS, name)) {
-    const [u, v] = STD_ANCHORS[name];
-    return { lx: u * w, ly: v * h };
+    const [u, v, wn] = STD_ANCHORS[name];
+    return { lx: u * w, ly: v * h, lz: wn * d };
   }
   const custom = entSpec.anchors?.[name];
   if (!custom) throw rigError('C2V_RIG_SCHEMA', `Unknown anchor ${entSpec.id}.${name}`);
   if (Number.isFinite(custom.u) && Number.isFinite(custom.v)) {
-    return { lx: custom.u * w, ly: custom.v * h };
+    const wn = Number.isFinite(custom.w) ? custom.w : 0.5;
+    return { lx: custom.u * w, ly: custom.v * h, lz: wn * d };
   }
   if (Number.isFinite(custom.dx) && Number.isFinite(custom.dy)) {
     const sx = entSpec.rest.w > 0 ? w / entSpec.rest.w : 1;
     const sy = entSpec.rest.h > 0 ? h / entSpec.rest.h : 1;
+    const sz = entSpec.rest.d > 0 ? d / entSpec.rest.d : 1;
+    const dz = Number.isFinite(custom.dz) ? custom.dz : 0;
     return custom.rigid
-      ? { lx: custom.dx, ly: custom.dy }
-      : { lx: custom.dx * sx, ly: custom.dy * sy };
+      ? { lx: custom.dx, ly: custom.dy, lz: dz }
+      : { lx: custom.dx * sx, ly: custom.dy * sy, lz: dz * sz };
   }
-  throw rigError('C2V_RIG_SCHEMA', `Anchor ${entSpec.id}.${name} must define {u,v} or {dx,dy}`);
+  throw rigError('C2V_RIG_SCHEMA', `Anchor ${entSpec.id}.${name} must define {u,v[,w]} or {dx,dy[,dz]}`);
+}
+
+// Unified SO(3) rotation matching Three.js default intrinsic Euler('XYZ') (= matrix R_x * R_y * R_z, so R_z -> R_y -> R_x on column vector).
+// Degenerates bit-identically to exact 2D rotation when rotX === 0 && rotY === 0.
+function eulerXYZToMat3(rotXDeg = 0, rotYDeg = 0, rotZDeg = 0) {
+  const rx = (rotXDeg * Math.PI) / 180;
+  const ry = (rotYDeg * Math.PI) / 180;
+  const rz = (-rotZDeg * Math.PI) / 180;
+  const c1 = Math.cos(rx), s1 = Math.sin(rx);
+  const c2 = Math.cos(ry), s2 = Math.sin(ry);
+  const c3 = Math.cos(rz), s3 = Math.sin(rz);
+  return [
+    c2 * c3, -c2 * s3, s2,
+    c1 * s3 + s1 * s2 * c3, c1 * c3 - s1 * s2 * s3, -s1 * c2,
+    s1 * s3 - c1 * s2 * c3, s1 * c3 + c1 * s2 * s3, c1 * c2,
+  ];
+}
+
+function mat3Mul(a, b) {
+  return [
+    a[0] * b[0] + a[1] * b[3] + a[2] * b[6], a[0] * b[1] + a[1] * b[4] + a[2] * b[7], a[0] * b[2] + a[1] * b[5] + a[2] * b[8],
+    a[3] * b[0] + a[4] * b[3] + a[5] * b[6], a[3] * b[1] + a[4] * b[4] + a[5] * b[7], a[3] * b[2] + a[4] * b[5] + a[5] * b[8],
+    a[6] * b[0] + a[7] * b[3] + a[8] * b[6], a[6] * b[1] + a[7] * b[4] + a[8] * b[7], a[6] * b[2] + a[7] * b[5] + a[8] * b[8],
+  ];
+}
+
+function mat3ToEulerXYZDeg(m) {
+  const m02 = Math.max(-1, Math.min(1, m[2]));
+  const ry = Math.asin(m02);
+  let rx, rz;
+  if (Math.abs(m02) < 0.9999999) {
+    rx = Math.atan2(-m[5], m[8]);
+    rz = Math.atan2(-m[1], m[0]);
+  } else {
+    rx = Math.atan2(m[7], m[4]);
+    rz = 0;
+  }
+  const toDeg = 180 / Math.PI;
+  const z0 = v => (Math.abs(v) < 1e-12 ? 0 : v);
+  return {
+    rotX: z0(rx * toDeg),
+    rotY: z0(ry * toDeg),
+    rotation: z0(-rz * toDeg),
+  };
+}
+
+function composeEulerXYZ(rx1 = 0, ry1 = 0, rz1 = 0, rx2 = 0, ry2 = 0, rz2 = 0) {
+  if (!rx1 && !ry1 && !rx2 && !ry2) {
+    return { rotX: 0, rotY: 0, rotation: rz1 + rz2 };
+  }
+  if (!rx2 && !ry2 && !rz2) return { rotX: rx1, rotY: ry1, rotation: rz1 };
+  if (!rx1 && !ry1 && !rz1) return { rotX: rx2, rotY: ry2, rotation: rz2 };
+  return mat3ToEulerXYZDeg(mat3Mul(eulerXYZToMat3(rx1, ry1, rz1), eulerXYZToMat3(rx2, ry2, rz2)));
+}
+
+function rotateOffset3D(dx, dy, dz, rotXDeg = 0, rotYDeg = 0, rotZDeg = 0) {
+  if (!rotXDeg && !rotYDeg) {
+    if (!rotZDeg) return { dx, dy, dz };
+    const rad = (rotZDeg * Math.PI) / 180;
+    const c = Math.cos(rad), s = Math.sin(rad);
+    return { dx: dx * c - dy * s, dy: dx * s + dy * c, dz };
+  }
+  const m = eulerXYZToMat3(rotXDeg, rotYDeg, rotZDeg);
+  const X = dx, Y = -dy, Z = dz;
+  const X3 = m[0] * X + m[1] * Y + m[2] * Z;
+  const Y3 = m[3] * X + m[4] * Y + m[5] * Z;
+  const Z3 = m[6] * X + m[7] * Y + m[8] * Z;
+  return { dx: X3, dy: -Y3, dz: Z3 };
+}
+
+function rotateOffset3DInverse(dx, dy, dz, rotXDeg = 0, rotYDeg = 0, rotZDeg = 0) {
+  if (!rotXDeg && !rotYDeg) {
+    if (!rotZDeg) return { dx, dy, dz };
+    const rad = (-rotZDeg * Math.PI) / 180;
+    const c = Math.cos(rad), s = Math.sin(rad);
+    return { dx: dx * c - dy * s, dy: dx * s + dy * c, dz };
+  }
+  const m = eulerXYZToMat3(rotXDeg, rotYDeg, rotZDeg);
+  const X = dx, Y = -dy, Z = dz;
+  // Orthogonal transpose R^T
+  const X3 = m[0] * X + m[3] * Y + m[6] * Z;
+  const Y3 = m[1] * X + m[4] * Y + m[7] * Z;
+  const Z3 = m[2] * X + m[5] * Y + m[8] * Z;
+  return { dx: X3, dy: -Y3, dz: Z3 };
 }
 
 function worldAnchor(entSpec, pose, name) {
-  const { lx, ly } = localAnchor(entSpec, name, pose.w, pose.h);
-  if (!pose.rotation) return { x: pose.x + lx, y: pose.y + ly };
+  const pz = pose.z ?? 0;
+  const pd = pose.d ?? 0;
+  const rx = pose.rotX ?? 0;
+  const ry = pose.rotY ?? 0;
+  const rz = pose.rotation ?? 0;
+  const { lx, ly, lz } = localAnchor(entSpec, name, pose.w, pose.h, pd);
+  if (!rz && !rx && !ry) return { x: pose.x + lx, y: pose.y + ly, z: pz + lz };
   const pivotName = entSpec.pivot ?? 'center';
-  const { lx: px, ly: py } = localAnchor(entSpec, pivotName, pose.w, pose.h);
-  const rad = (pose.rotation * Math.PI) / 180;
-  const c = Math.cos(rad), s = Math.sin(rad);
-  const dx = lx - px, dy = ly - py;
+  const { lx: px, ly: py, lz: pzLoc } = localAnchor(entSpec, pivotName, pose.w, pose.h, pd);
+  const r = rotateOffset3D(lx - px, ly - py, lz - pzLoc, rx, ry, rz);
   return {
-    x: pose.x + px + dx * c - dy * s,
-    y: pose.y + py + dx * s + dy * c,
+    x: pose.x + px + r.dx,
+    y: pose.y + py + r.dy,
+    z: pz + pzLoc + r.dz,
   };
 }
 
 function poseBounds(entSpec, pose) {
-  if (!pose.rotation) {
-    return { x0: pose.x, x1: pose.x + pose.w, y0: pose.y, y1: pose.y + pose.h };
+  const pz = pose.z ?? 0;
+  const pd = pose.d ?? 0;
+  const rx = pose.rotX ?? 0;
+  const ry = pose.rotY ?? 0;
+  const rz = pose.rotation ?? 0;
+  if (!rz && !rx && !ry) {
+    return { x0: pose.x, x1: pose.x + pose.w, y0: pose.y, y1: pose.y + pose.h, z0: pz, z1: pz + pd };
   }
-  const corners = [
-    worldAnchor(entSpec, pose, 'topLeft'),
-    worldAnchor(entSpec, pose, 'topRight'),
-    worldAnchor(entSpec, pose, 'bottomLeft'),
-    worldAnchor(entSpec, pose, 'bottomRight'),
-  ];
-  return {
-    x0: Math.min(corners[0].x, corners[1].x, corners[2].x, corners[3].x),
-    x1: Math.max(corners[0].x, corners[1].x, corners[2].x, corners[3].x),
-    y0: Math.min(corners[0].y, corners[1].y, corners[2].y, corners[3].y),
-    y1: Math.max(corners[0].y, corners[1].y, corners[2].y, corners[3].y),
-  };
+  if (!rx && !ry) {
+    const corners = [
+      worldAnchor(entSpec, pose, 'topLeft'),
+      worldAnchor(entSpec, pose, 'topRight'),
+      worldAnchor(entSpec, pose, 'bottomLeft'),
+      worldAnchor(entSpec, pose, 'bottomRight'),
+    ];
+    return {
+      x0: Math.min(corners[0].x, corners[1].x, corners[2].x, corners[3].x),
+      x1: Math.max(corners[0].x, corners[1].x, corners[2].x, corners[3].x),
+      y0: Math.min(corners[0].y, corners[1].y, corners[2].y, corners[3].y),
+      y1: Math.max(corners[0].y, corners[1].y, corners[2].y, corners[3].y),
+      z0: pz,
+      z1: pz + pd,
+    };
+  }
+  const pivotName = entSpec.pivot ?? 'center';
+  const { lx: px, ly: py, lz: pzLoc } = localAnchor(entSpec, pivotName, pose.w, pose.h, pd);
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+  for (const cx of [0, pose.w]) {
+    for (const cy of [0, pose.h]) {
+      for (const cz of [0, pd]) {
+        const r = rotateOffset3D(cx - px, cy - py, cz - pzLoc, rx, ry, rz);
+        const wx = pose.x + px + r.dx;
+        const wy = pose.y + py + r.dy;
+        const wz = pz + pzLoc + r.dz;
+        if (wx < x0) x0 = wx; if (wx > x1) x1 = wx;
+        if (wy < y0) y0 = wy; if (wy > y1) y1 = wy;
+        if (wz < z0) z0 = wz; if (wz > z1) z1 = wz;
+      }
+    }
+  }
+  return { x0, x1, y0, y1, z0, z1 };
 }
 
 function boundsOverlapOnAxis(ba, bb, ax, margin = EPS) {
-  return ax === 'x'
-    ? Math.min(ba.x1, bb.x1) - Math.max(ba.x0, bb.x0) >= -margin
-    : Math.min(ba.y1, bb.y1) - Math.max(ba.y0, bb.y0) >= -margin;
+  if (ax === 'x') return Math.min(ba.x1, bb.x1) - Math.max(ba.x0, bb.x0) >= -margin;
+  if (ax === 'y') return Math.min(ba.y1, bb.y1) - Math.max(ba.y0, bb.y0) >= -margin;
+  return Math.min(ba.z1, bb.z1) - Math.max(ba.z0, bb.z0) >= -margin;
 }
 
 function applyEasing(u, mode = 'linear') {
@@ -191,18 +312,44 @@ function resolveKeyVal(v, keyIdx, drv, eSpec, pose, curAttach, entities, poses) 
   const refPose = poses.get(v._to.entity);
   const refPt = worldAnchor(refSpec, refPose, v._to.member);
   const ax = drv._prop;
-  const zeroOriginPose = { x: 0, y: 0, w: pose.w, h: pose.h, rotation: pose.rotation };
+  const zeroOriginPose = {
+    x: 0, y: 0, z: 0,
+    w: pose.w, h: pose.h, d: pose.d ?? 0,
+    rotation: pose.rotation, rotX: pose.rotX ?? 0, rotY: pose.rotY ?? 0,
+  };
   const selfOff = worldAnchor(eSpec, zeroOriginPose, v.selfAnchor ?? 'topLeft')[ax];
   const desiredAnchorPos = refPt[ax] + (v.offset ?? 0);
   if (curAttach?.localMotion) {
     const pSpec = entities.get(curAttach.parent);
     const pPose = poses.get(curAttach.parent);
+    const mode = curAttach.mode ?? 'rigid';
+    const inheritRot = mode === 'rigid' && curAttach.inheritRotation !== false;
+    let effRot = { rotX: pose.rotX ?? 0, rotY: pose.rotY ?? 0, rotation: pose.rotation ?? 0 };
+    if (inheritRot) {
+      const pPlusOff = composeEulerXYZ(
+        pPose.rotX ?? 0, pPose.rotY ?? 0, pPose.rotation ?? 0,
+        curAttach.rotXOffset ?? 0, curAttach.rotYOffset ?? 0, curAttach.rotationOffset ?? 0
+      );
+      effRot = composeEulerXYZ(pPlusOff.rotX, pPlusOff.rotY, pPlusOff.rotation, pose.rotX ?? 0, pose.rotY ?? 0, pose.rotation ?? 0);
+    }
+    const worldZeroPose = {
+      x: 0, y: 0, z: 0,
+      w: pose.w, h: pose.h, d: pose.d ?? 0,
+      rotation: effRot.rotation, rotX: effRot.rotX, rotY: effRot.rotY,
+    };
     const pAnchor = worldAnchor(pSpec, pPose, curAttach.parentAnchor ?? 'center');
-    const cAttachOff = worldAnchor(eSpec, zeroOriginPose, curAttach.childAnchor ?? 'center')[ax];
-    const axIdx = ax === 'x' ? 0 : 1;
+    const selfOffVec = worldAnchor(eSpec, worldZeroPose, v.selfAnchor ?? 'topLeft');
+    const cAttachOffVec = worldAnchor(eSpec, worldZeroPose, curAttach.childAnchor ?? 'center');
+    const dxW = (refPt.x + (ax === 'x' ? (v.offset ?? 0) : 0)) + (cAttachOffVec.x - selfOffVec.x) - pAnchor.x;
+    const dyW = (refPt.y + (ax === 'y' ? (v.offset ?? 0) : 0)) + (cAttachOffVec.y - selfOffVec.y) - pAnchor.y;
+    const dzW = ((refPt.z ?? 0) + (ax === 'z' ? (v.offset ?? 0) : 0)) + ((cAttachOffVec.z ?? 0) - (selfOffVec.z ?? 0)) - (pAnchor.z ?? 0);
+    const localVec = mode === 'rigid'
+      ? rotateOffset3DInverse(dxW, dyW, dzW, pPose.rotX ?? 0, pPose.rotY ?? 0, pPose.rotation ?? 0)
+      : { dx: dxW, dy: dyW, dz: dzW };
+    const axIdx = ax === 'x' ? 0 : ax === 'y' ? 1 : 2;
     const off0 = curAttach.offset?.[axIdx] ?? 0;
-    const desiredChildAttachWorld = desiredAnchorPos + (cAttachOff - selfOff);
-    return desiredChildAttachWorld - pAnchor[ax] - off0;
+    const localCoord = ax === 'x' ? localVec.dx : ax === 'y' ? localVec.dy : localVec.dz;
+    return localCoord - off0;
   }
   return desiredAnchorPos - selfOff;
 }
@@ -249,68 +396,173 @@ function isWindowActive(when, f, events, frames) {
 function solveAttachPose(childSpec, childPose, rel, parentSpec, parentPose) {
   const mode = rel.mode ?? 'rigid';
   const pAnchor = worldAnchor(parentSpec, parentPose, rel.parentAnchor ?? 'center');
-  const [ox0, oy0] = rel.offset ?? [0, 0];
-  // When localMotion is true, childPose.x/y act as animated local offset relative to parentAnchor
+  const [ox0 = 0, oy0 = 0, oz0 = 0] = rel.offset ?? [0, 0, 0];
+  // When localMotion is true, childPose.x/y/z act as animated local offset relative to parentAnchor
   const ox = rel.localMotion ? ox0 + childPose.x : ox0;
   const oy = rel.localMotion ? oy0 + childPose.y : oy0;
-  let dx = ox, dy = oy;
-  if (mode === 'rigid' && parentPose.rotation) {
-    const rad = (parentPose.rotation * Math.PI) / 180;
-    const c = Math.cos(rad), s = Math.sin(rad);
-    dx = ox * c - oy * s;
-    dy = ox * s + oy * c;
+  const oz = rel.localMotion ? oz0 + (childPose.z ?? 0) : oz0;
+  const r = mode === 'rigid'
+    ? rotateOffset3D(ox, oy, oz, parentPose.rotX ?? 0, parentPose.rotY ?? 0, parentPose.rotation ?? 0)
+    : { dx: ox, dy: oy, dz: oz };
+  const targetWorld = { x: pAnchor.x + r.dx, y: pAnchor.y + r.dy, z: pAnchor.z + r.dz };
+  const inheritRot = mode === 'rigid' && rel.inheritRotation !== false;
+  let rot = childPose.rotation ?? 0;
+  let rotX = childPose.rotX ?? 0;
+  let rotY = childPose.rotY ?? 0;
+  if (inheritRot) {
+    const pPlusOff = composeEulerXYZ(
+      parentPose.rotX ?? 0, parentPose.rotY ?? 0, parentPose.rotation ?? 0,
+      rel.rotXOffset ?? 0, rel.rotYOffset ?? 0, rel.rotationOffset ?? 0
+    );
+    const finalRot = rel.localMotion
+      ? composeEulerXYZ(pPlusOff.rotX, pPlusOff.rotY, pPlusOff.rotation, childPose.rotX ?? 0, childPose.rotY ?? 0, childPose.rotation ?? 0)
+      : pPlusOff;
+    rot = finalRot.rotation;
+    rotX = finalRot.rotX;
+    rotY = finalRot.rotY;
   }
-  const targetWorld = { x: pAnchor.x + dx, y: pAnchor.y + dy };
-  const rot = mode === 'rigid' && rel.inheritRotation !== false
-    ? parentPose.rotation + (rel.rotationOffset ?? 0)
-    : childPose.rotation;
-  const basePose = rel.localMotion ? { ...childPose, x: 0, y: 0, rotation: rot } : { ...childPose, rotation: rot };
+  const basePose = rel.localMotion
+    ? { ...childPose, x: 0, y: 0, z: 0, rotation: rot, rotX, rotY }
+    : { ...childPose, rotation: rot, rotX, rotY };
   const cAnchor = worldAnchor(childSpec, basePose, rel.childAnchor ?? 'center');
   basePose.x += targetWorld.x - cAnchor.x;
   basePose.y += targetWorld.y - cAnchor.y;
+  basePose.z = (basePose.z ?? 0) + (targetWorld.z - cAnchor.z);
   return basePose;
 }
 
-function solveReach(limbId, rel, f, rootPt, targetPt, onUnreachable = null) {
+function solveReach(limbId, rel, f, rootPt, targetPt, onUnreachable = null, prevState = null) {
   const L1 = rel.L1, L2 = rel.L2;
-  const dx = targetPt.x - rootPt.x, dy = targetPt.y - rootPt.y;
-  const dist = Math.hypot(dx, dy);
+  const plane = rel.plane ?? 'xy';
+  const rz0 = rootPt.z ?? 0, tz0 = targetPt.z ?? 0;
+  const bend = rel.bend ?? 'cw';
   const maxReach = L1 + L2, minReach = Math.abs(L1 - L2);
+
+  if (plane === 'vertical3d') {
+    const dx = targetPt.x - rootPt.x;
+    const dy = targetPt.y - rootPt.y;
+    const dz = tz0 - rz0;
+    const horiz = Math.hypot(dx, dz);
+    const dist = Math.hypot(horiz, dy);
+    if (dist > maxReach + 1e-3 || dist < minReach - 1e-3) {
+      const err = rigError('C2V_UNREACHABLE',
+        `Limb ${limbId} unreachable (vertical3d) at frame ${f}: dist=${dist.toFixed(2)}px not in [${minReach.toFixed(2)}, ${maxReach.toFixed(2)}]`,
+        { frame: f, limb: limbId, relation: rel.id, plane, dist, minReach, maxReach });
+      if (!onUnreachable) throw err;
+      onUnreachable(err, Math.max(0, dist - maxReach, minReach - dist));
+    }
+    const atZenith = horiz <= 1e-6;
+    const uxH = atZenith ? (prevState?.uxH ?? 1) : dx / horiz;
+    const uzH = atZenith ? (prevState?.uzH ?? 0) : dz / horiz;
+    const yawDeg = (Math.atan2(uzH, uxH) * 180) / Math.PI;
+    let jr, jy;
+    if (dist < 1e-6) {
+      const sign = (bend === 'ccw' || bend === 'up') ? -1 : 1;
+      jr = 0;
+      jy = rootPt.y + sign * L1;
+    } else {
+      const d = Math.min(maxReach, Math.max(minReach, dist));
+      const a = (L1 * L1 - L2 * L2 + d * d) / (2 * d);
+      const h = Math.sqrt(Math.max(0, L1 * L1 - a * a));
+      const ur = horiz / dist, uy = dy / dist;
+      const mr = a * ur, my = rootPt.y + a * uy;
+      const nr = -uy, ny = ur;
+      const jA = { r: mr + nr * h, y: my + ny * h };
+      const jB = { r: mr - nr * h, y: my - ny * h };
+      let preferred, alt;
+      if (bend === 'up') {
+        const pickA = Math.abs(jA.y - jB.y) > 1e-6 ? jA.y < jB.y : dy > 0;
+        preferred = pickA ? jA : jB;
+        alt = pickA ? jB : jA;
+      } else if (bend === 'down') {
+        const pickA = Math.abs(jA.y - jB.y) > 1e-6 ? jA.y > jB.y : dy <= 0;
+        preferred = pickA ? jA : jB;
+        alt = pickA ? jB : jA;
+      } else if (bend === 'ccw') {
+        preferred = jB;
+        alt = jA;
+      } else {
+        preferred = jA;
+        alt = jB;
+      }
+      // Continuous IK branch tracking across zenith/nadir singularities (prevents 180-deg elbow teleport)
+      let chosen = preferred;
+      if (prevState?.joint) {
+        const ptPref = { x: rootPt.x + preferred.r * uxH, y: preferred.y, z: rz0 + preferred.r * uzH };
+        const ptAlt = { x: rootPt.x + alt.r * uxH, y: alt.y, z: rz0 + alt.r * uzH };
+        const dPref = Math.hypot(ptPref.x - prevState.joint.x, ptPref.y - prevState.joint.y, ptPref.z - prevState.joint.z);
+        const dAlt = Math.hypot(ptAlt.x - prevState.joint.x, ptAlt.y - prevState.joint.y, ptAlt.z - prevState.joint.z);
+        const endStep = prevState.end
+          ? Math.hypot(targetPt.x - prevState.end.x, targetPt.y - prevState.end.y, tz0 - prevState.end.z)
+          : 0;
+        if (atZenith) {
+          chosen = dAlt < dPref ? alt : preferred;
+        } else if (dPref > Math.max(40, 4 * endStep) && dAlt < dPref * 0.35 && dAlt <= Math.max(24, 3 * endStep + 8)) {
+          chosen = alt;
+        }
+      }
+      jr = chosen.r;
+      jy = chosen.y;
+    }
+    const joint = { x: rootPt.x + jr * uxH, y: jy, z: rz0 + jr * uzH };
+    const angle1 = (Math.atan2(jy - rootPt.y, jr) * 180) / Math.PI;
+    const angle2 = (Math.atan2(targetPt.y - jy, horiz - jr) * 180) / Math.PI;
+    return Object.freeze({
+      id: limbId,
+      plane,
+      root: Object.freeze({ x: rootPt.x, y: rootPt.y, z: rz0 }),
+      joint: Object.freeze(joint),
+      end: Object.freeze({ x: targetPt.x, y: targetPt.y, z: tz0 }),
+      L1, L2, angle1, angle2, yawDeg,
+      visible: true,
+    });
+  }
+
+  const [ax1, ax2, ax3] = plane === 'xz' ? ['x', 'z', 'y'] : plane === 'yz' ? ['y', 'z', 'x'] : ['x', 'y', 'z'];
+  const r1 = ax1 === 'z' ? rz0 : rootPt[ax1], r2 = ax2 === 'z' ? rz0 : rootPt[ax2], r3 = ax3 === 'z' ? rz0 : rootPt[ax3];
+  const t1 = ax1 === 'z' ? tz0 : targetPt[ax1], t2 = ax2 === 'z' ? tz0 : targetPt[ax2], t3 = ax3 === 'z' ? tz0 : targetPt[ax3];
+  const d1 = t1 - r1, d2 = t2 - r2;
+  const dist = Math.hypot(d1, d2);
   if (dist > maxReach + 1e-3 || dist < minReach - 1e-3) {
     const err = rigError('C2V_UNREACHABLE',
       `Limb ${limbId} unreachable at frame ${f}: dist=${dist.toFixed(2)}px not in [${minReach.toFixed(2)}, ${maxReach.toFixed(2)}]`,
-      { frame: f, limb: limbId, relation: rel.id, dist, minReach, maxReach });
+      { frame: f, limb: limbId, relation: rel.id, plane, dist, minReach, maxReach });
     if (!onUnreachable) throw err;
     onUnreachable(err, Math.max(0, dist - maxReach, minReach - dist));
   }
-  const bend = rel.bend ?? 'cw';
-  let joint;
+  let j1, j2, j3;
   if (dist < 1e-6) {
-    // Degenerate coincident root & target (valid only when L1 ~= L2): preserve exact L1 & L2 segment lengths
     const sign = (bend === 'ccw' || bend === 'up') ? -1 : 1;
-    joint = { x: rootPt.x, y: rootPt.y + sign * L1 };
+    j1 = r1;
+    j2 = r2 + sign * L1;
+    j3 = 0.5 * (r3 + t3);
   } else {
     const d = Math.min(maxReach, Math.max(minReach, dist));
     const a = (L1 * L1 - L2 * L2 + d * d) / (2 * d);
     const h = Math.sqrt(Math.max(0, L1 * L1 - a * a));
-    const ux = dx / dist, uy = dy / dist;
-    const mx = rootPt.x + a * ux;
-    const my = rootPt.y + a * uy;
-    const nx = -uy, ny = ux;
-    const jCw = { x: mx + nx * h, y: my + ny * h };
-    const jCcw = { x: mx - nx * h, y: my - ny * h };
-    if (bend === 'ccw') joint = jCcw;
-    else if (bend === 'down') joint = jCw.y >= jCcw.y ? jCw : jCcw;
-    else if (bend === 'up') joint = jCw.y <= jCcw.y ? jCw : jCcw;
-    else joint = jCw;
+    const u1 = d1 / dist, u2 = d2 / dist;
+    const m1 = r1 + a * u1;
+    const m2 = r2 + a * u2;
+    const n1 = -u2, n2 = u1;
+    const jCw = [m1 + n1 * h, m2 + n2 * h];
+    const jCcw = [m1 - n1 * h, m2 - n2 * h];
+    let chosen;
+    if (bend === 'ccw') chosen = jCcw;
+    else if (bend === 'down') chosen = jCw[1] >= jCcw[1] ? jCw : jCcw;
+    else if (bend === 'up') chosen = jCw[1] <= jCcw[1] ? jCw : jCcw;
+    else chosen = jCw;
+    [j1, j2] = chosen;
+    j3 = r3 + Math.max(0, Math.min(1, a / dist)) * (t3 - r3);
   }
-  const angle1 = (Math.atan2(joint.y - rootPt.y, joint.x - rootPt.x) * 180) / Math.PI;
-  const angle2 = (Math.atan2(targetPt.y - joint.y, targetPt.x - joint.x) * 180) / Math.PI;
+  const joint = { [ax1]: j1, [ax2]: j2, [ax3]: j3 };
+  const angle1 = (Math.atan2(j2 - r2, j1 - r1) * 180) / Math.PI;
+  const angle2 = (Math.atan2(t2 - j2, t1 - j1) * 180) / Math.PI;
   return Object.freeze({
     id: limbId,
-    root: Object.freeze({ x: rootPt.x, y: rootPt.y }),
-    joint: Object.freeze(joint),
-    end: Object.freeze({ x: targetPt.x, y: targetPt.y }),
+    plane,
+    root: Object.freeze({ x: rootPt.x, y: rootPt.y, z: rz0 }),
+    joint: Object.freeze({ x: joint.x, y: joint.y, z: joint.z }),
+    end: Object.freeze({ x: targetPt.x, y: targetPt.y, z: tz0 }),
     L1, L2, angle1, angle2,
     visible: true,
   });
@@ -321,16 +573,28 @@ function freezeEntityFrame(spec, pose, state, visible, managedSet, layer = null)
   for (const name of Object.keys(STD_ANCHORS)) anchors[name] = Object.freeze(worldAnchor(spec, pose, name));
   for (const name of Object.keys(spec.anchors ?? {})) anchors[name] = Object.freeze(worldAnchor(spec, pose, name));
   const pivotName = spec.pivot ?? 'center';
-  const pivotLocal = localAnchor(spec, pivotName, pose.w, pose.h);
-  const pivotWorld = { x: pose.x + pivotLocal.lx, y: pose.y + pivotLocal.ly };
-  const rotation = Math.abs(pose.rotation) < 1e-6 ? 0 : pose.rotation;
+  const pd = pose.d ?? 0;
+  const pz = pose.z ?? 0;
+  const pivotLocal = localAnchor(spec, pivotName, pose.w, pose.h, pd);
+  const pivotWorld = { x: pose.x + pivotLocal.lx, y: pose.y + pivotLocal.ly, z: pz + pivotLocal.lz };
+  const cleanRot = v => (Math.abs(v ?? 0) < 1e-6 ? 0 : v);
+  const rotation = cleanRot(pose.rotation);
+  const rotX = cleanRot(pose.rotX);
+  const rotY = cleanRot(pose.rotY);
+  const restObj = spec.rest.d > 0
+    ? Object.freeze({ w: spec.rest.w, h: spec.rest.h, d: spec.rest.d })
+    : Object.freeze({ w: spec.rest.w, h: spec.rest.h });
   return Object.freeze({
-    x: pose.x, y: pose.y, w: pose.w, h: pose.h,
-    rest: Object.freeze({ w: spec.rest.w, h: spec.rest.h }),
+    x: pose.x, y: pose.y, z: pz,
+    w: pose.w, h: pose.h, d: pd,
+    rest: restObj,
     point: spec.point,
     scaleX: spec.rest.w > 0 ? pose.w / spec.rest.w : 1,
     scaleY: spec.rest.h > 0 ? pose.h / spec.rest.h : 1,
+    scaleZ: spec.rest.d > 0 ? pd / spec.rest.d : 1,
     rotation,
+    rotX,
+    rotY,
     pivotLocal: Object.freeze(pivotLocal),
     pivotWorld: Object.freeze(pivotWorld),
     anchors: Object.freeze(anchors),
@@ -410,19 +674,24 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
     if (e.point !== undefined && typeof e.point !== 'boolean') {
       throw rigError('C2V_RIG_SCHEMA', `Invalid point flag on entity ${e.id}: expected boolean`);
     }
-    const w = e.rest?.w ?? 0, h = e.rest?.h ?? 0;
-    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 0 || h < 0) throw rigError('C2V_RIG_SCHEMA', `Invalid rest size: ${e.id}`);
-    if (e.point === true && (w > 0 || h > 0)) {
-      throw rigError('C2V_RIG_SCHEMA', `Point entity ${e.id} must have zero rest size (got {w:${w}, h:${h}})`);
+    const w = e.rest?.w ?? 0, h = e.rest?.h ?? 0, d = e.rest?.d ?? 0;
+    if (!Number.isFinite(w) || !Number.isFinite(h) || !Number.isFinite(d) || w < 0 || h < 0 || d < 0) {
+      throw rigError('C2V_RIG_SCHEMA', `Invalid rest size: ${e.id}`);
     }
-    const isPoint = Boolean(e.point || (w === 0 && h === 0));
+    if (e.point === true && (w > 0 || h > 0 || d > 0)) {
+      throw rigError('C2V_RIG_SCHEMA', `Point entity ${e.id} must have zero rest size (got {w:${w}, h:${h}, d:${d}})`);
+    }
+    const isPoint = Boolean(e.point || (w === 0 && h === 0 && d === 0));
     entities.set(e.id, {
       id: e.id,
-      rest: { w, h },
+      rest: { w, h, d },
       point: isPoint,
       x: Number.isFinite(e.x) ? e.x : 0,
       y: Number.isFinite(e.y) ? e.y : 0,
+      z: Number.isFinite(e.z) ? e.z : 0,
       rotation: Number.isFinite(e.rotation) ? e.rotation : 0,
+      rotX: Number.isFinite(e.rotX) ? e.rotX : 0,
+      rotY: Number.isFinite(e.rotY) ? e.rotY : 0,
       pivot: e.pivot ?? 'center',
       anchors: e.anchors ?? {},
       state: e.state ?? null,
@@ -526,9 +795,9 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
       rel._deps = [ref.entity];
     } else if (rel.type === 'span') {
       if (!entities.has(rel.entity)) throw rigError('C2V_RIG_SCHEMA', `Unknown entity in span ${rel.id}`);
-      if (rel.axis !== 'x' && rel.axis !== 'y') throw rigError('C2V_RIG_SCHEMA', `Invalid axis in span ${rel.id}`);
+      if (!SPAN_AXES.has(rel.axis)) throw rigError('C2V_RIG_SCHEMA', `Invalid axis in span ${rel.id}`);
       const spanEnt = entities.get(rel.entity);
-      const mainDim = rel.axis === 'y' ? 'h' : 'w';
+      const mainDim = rel.axis === 'y' ? 'h' : rel.axis === 'z' ? 'd' : 'w';
       if (!(spanEnt.rest[mainDim] > 0)) {
         throw rigError('C2V_RIG_SCHEMA',
           `Span ${rel.id} requires entity ${rel.entity} to have positive rest.${mainDim} (got ${spanEnt.rest[mainDim]})`,
@@ -571,6 +840,7 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
         throw rigError('C2V_RIG_SCHEMA', `Invalid segment lengths L1/L2 in reach ${rel.id}`);
       }
       if (rel.bend !== undefined && !REACH_BENDS.has(rel.bend)) throw rigError('C2V_RIG_SCHEMA', `Invalid reach bend "${rel.bend}" in ${rel.id}`);
+      if (rel.plane !== undefined && !REACH_PLANES.has(rel.plane)) throw rigError('C2V_RIG_SCHEMA', `Invalid reach plane "${rel.plane}" in ${rel.id}`);
       rel._root = parseRef(rel.rootAnchor, entities);
       rel._target = parseRef(rel.targetAnchor, entities);
       reachRels.push(rel);
@@ -629,8 +899,8 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
           if (d.relative) throw rigError('C2V_RIG_SCHEMA', `"current" keyframe cannot be combined with relative: true (${d.id})`);
           parsedKeys.push(segEase ? [k[0], 'current', segEase] : [k[0], 'current']);
         } else if (rawV && typeof rawV === 'object' && typeof rawV.to === 'string') {
-          if (member !== 'x' && member !== 'y') {
-            throw rigError('C2V_RIG_SCHEMA', `Anchor target keyframe only allowed on x/y drivers (${d.id})`);
+          if (member !== 'x' && member !== 'y' && member !== 'z') {
+            throw rigError('C2V_RIG_SCHEMA', `Anchor target keyframe only allowed on x/y/z drivers (${d.id})`);
           }
           if (d.relative) {
             throw rigError('C2V_RIG_SCHEMA', `Anchor target keyframe cannot be combined with relative: true (${d.id})`);
@@ -710,10 +980,112 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
     return { ...sc, _idx: idx };
   });
 
+  // Optional declarative first-class 3D camera (rig-3D coordinates, 100% optional & backward-compatible)
+  let cameraSpec = null;
+  if (spec.camera !== undefined && spec.camera !== null) {
+    if (typeof spec.camera !== 'object' || Array.isArray(spec.camera)) {
+      throw rigError('C2V_RIG_SCHEMA', 'spec.camera must be an object');
+    }
+    const cam = spec.camera;
+    const fov = cam.fov ?? 38;
+    if (!Number.isFinite(fov) || fov <= 5 || fov >= 150) {
+      throw rigError('C2V_RIG_SCHEMA', `Invalid camera.fov: ${fov} (expected in (5, 150))`);
+    }
+    const parseVec3 = (arr, fallback, label) => {
+      if (arr === undefined) return [...fallback];
+      if (!Array.isArray(arr) || arr.length !== 3 || !arr.every(Number.isFinite)) {
+        throw rigError('C2V_RIG_SCHEMA', `Invalid camera.${label}: expected [x, y, z]`);
+      }
+      return [...arr];
+    };
+    const position = parseVec3(cam.position, [960, 540, 1600], 'position');
+    const target = parseVec3(cam.target, [960, 540, 0], 'target');
+    const keepInFrame = [];
+    if (cam.keepInFrame !== undefined) {
+      if (!Array.isArray(cam.keepInFrame)) {
+        throw rigError('C2V_RIG_SCHEMA', 'camera.keepInFrame must be an array of entity IDs');
+      }
+      for (const eid of cam.keepInFrame) {
+        if (typeof eid !== 'string' || (!entities.has(eid) && !reachByLimb.has(eid))) {
+          throw rigError('C2V_RIG_SCHEMA', `Unknown entity or limb "${eid}" in camera.keepInFrame`);
+        }
+        keepInFrame.push(eid);
+      }
+    }
+    const camDrivers = [];
+    const camDrvIds = new Set();
+    for (const d of cam.drivers ?? []) {
+      if (!d || !ID_RE.test(d.id ?? '') || camDrvIds.has(d.id)) {
+        throw rigError('C2V_RIG_SCHEMA', `Invalid or duplicate camera driver: ${d?.id}`);
+      }
+      camDrvIds.add(d.id);
+      if (!CAM_PROPS.has(d.target)) {
+        throw rigError('C2V_RIG_SCHEMA', `Invalid camera driver target "${d.target}" on ${d.id}`);
+      }
+      validateWhen(d.when, events, frames, `camera.driver ${d.id}`);
+      if (d.easing !== undefined && !EASINGS.has(d.easing)) {
+        throw rigError('C2V_RIG_SCHEMA', `Invalid easing "${d.easing}" in camera driver ${d.id}`);
+      }
+      if (!Array.isArray(d.keys) || !d.keys.length) {
+        throw rigError('C2V_RIG_SCHEMA', `Empty keys in camera driver ${d.id}`);
+      }
+      const parsedCamKeys = [];
+      for (let i = 0; i < d.keys.length; i++) {
+        const k = d.keys[i];
+        if (!Array.isArray(k) || (k.length !== 2 && k.length !== 3) || !Number.isFinite(k[0])) {
+          throw rigError('C2V_RIG_SCHEMA', `Bad keyframe in camera driver ${d.id}`);
+        }
+        const segEase = k.length === 3 ? k[2] : undefined;
+        if (segEase !== undefined && !EASINGS.has(segEase)) {
+          throw rigError('C2V_RIG_SCHEMA', `Invalid segment easing "${segEase}" in camera driver ${d.id}`);
+        }
+        if (i > 0 && k[0] <= d.keys[i - 1][0]) {
+          throw rigError('C2V_RIG_SCHEMA', `Non-ascending keyframes in camera driver ${d.id}`);
+        }
+        const rawV = k[1];
+        if (Number.isFinite(rawV)) {
+          parsedCamKeys.push(segEase ? [k[0], rawV, segEase] : [k[0], rawV]);
+        } else if (rawV === 'current') {
+          parsedCamKeys.push(segEase ? [k[0], 'current', segEase] : [k[0], 'current']);
+        } else if (rawV && typeof rawV === 'object' && typeof rawV.to === 'string' && d.target !== 'fov') {
+          const toRef = parseRef(rawV.to, entities);
+          validateAnchorExists(entities.get(toRef.entity), toRef.member, `camera driver ${d.id}`);
+          const offset = rawV.offset ?? 0;
+          if (!Number.isFinite(offset)) throw rigError('C2V_RIG_SCHEMA', `Non-finite offset in camera driver ${d.id}`);
+          const targetObj = { _to: toRef, offset };
+          parsedCamKeys.push(segEase ? [k[0], targetObj, segEase] : [k[0], targetObj]);
+        } else {
+          throw rigError('C2V_RIG_SCHEMA', `Bad keyframe value in camera driver ${d.id}`);
+        }
+      }
+      if (d.startEvent !== undefined) parseTimeExpr(d.startEvent, events, frames, `camera driver ${d.id}.startEvent`, false);
+      if (d.stopEvent !== undefined) parseTimeExpr(d.stopEvent, events, frames, `camera driver ${d.id}.stopEvent`, true);
+      camDrivers.push({ ...d, keys: parsedCamKeys, _currentSnap: new Map() });
+    }
+    cameraSpec = { fov, position, target, keepInFrame, drivers: camDrivers };
+  }
+
   // 5. Compile-time forward pass: f = 0 .. frames - 1
   const rawFrames = new Array(frames);
-  const basePose = new Map([...entities.entries()].map(([id, e]) => [id, { x: e.x, y: e.y, w: e.rest.w, h: e.rest.h, rotation: e.rotation }]));
-  const lastWorldPose = new Map([...entities.entries()].map(([id, e]) => [id, { x: e.x, y: e.y, w: e.rest.w, h: e.rest.h, rotation: e.rotation }]));
+  const prevLimbState = new Map();
+  let lastCamState = cameraSpec
+    ? {
+        'position.x': cameraSpec.position[0],
+        'position.y': cameraSpec.position[1],
+        'position.z': cameraSpec.position[2],
+        'target.x': cameraSpec.target[0],
+        'target.y': cameraSpec.target[1],
+        'target.z': cameraSpec.target[2],
+        fov: cameraSpec.fov,
+      }
+    : null;
+  const makeInitialPose = e => ({
+    x: e.x, y: e.y, z: e.z,
+    w: e.rest.w, h: e.rest.h, d: e.rest.d,
+    rotation: e.rotation, rotX: e.rotX, rotY: e.rotY,
+  });
+  const basePose = new Map([...entities.entries()].map(([id, e]) => [id, makeInitialPose(e)]));
+  const lastWorldPose = new Map([...entities.entries()].map(([id, e]) => [id, makeInitialPose(e)]));
   const lastSpanMeta = new Map([...entities.entries()].map(([id]) => [id, Object.create(null)]));
   const prevAttach = new Map();       // entityId -> active attach relation at f-1
   const spanEverActive = new Map();   // relId -> boolean
@@ -820,18 +1192,28 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
           const lw = lastWorldPose.get(eid);
           bp.x = lw.x;
           bp.y = lw.y;
+          bp.z = lw.z;
           bp.rotation = lw.rotation;
+          bp.rotX = lw.rotX;
+          bp.rotY = lw.rotY;
         } else if (enteringLocalMotion) {
           bp.x = 0;
           bp.y = 0;
+          bp.z = 0;
           bp.rotation = 0;
+          bp.rotX = 0;
+          bp.rotY = 0;
         }
 
-        const pose = { x: bp.x, y: bp.y, w: bp.w, h: bp.h, rotation: bp.rotation };
+        const pose = {
+          x: bp.x, y: bp.y, z: bp.z,
+          w: bp.w, h: bp.h, d: bp.d,
+          rotation: bp.rotation, rotX: bp.rotX, rotY: bp.rotY,
+        };
         const managed = new Set();
         const drivenProps = new Map();
         const elasticMoved = new Set();
-        const elasticOffset = { x: 0, y: 0, rotation: 0 };
+        const elasticOffset = { x: 0, y: 0, z: 0, rotation: 0, rotX: 0, rotY: 0 };
 
         // 5a. Apply drivers in two passes: non-position (w, h, rotation) FIRST so anchor-target x/y drivers see final size & rotation!
         const springDrivers = [];
@@ -903,8 +1285,8 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
           }
         };
 
-        runKeyframePass(p => p !== 'x' && p !== 'y');
-        runKeyframePass(p => p === 'x' || p === 'y');
+        runKeyframePass(p => p !== 'x' && p !== 'y' && p !== 'z');
+        runKeyframePass(p => p === 'x' || p === 'y' || p === 'z');
 
         // Collect active damped_spring drivers (respecting drv.when!)
         for (const drv of driversByEntity.get(eid)) {
@@ -918,7 +1300,7 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
         // Apply damped_spring drivers with state inheritance from pre-release deformation (zero release discontinuity!)
         for (const { drv, startF } of springDrivers) {
           if (drv._releaseDelta === undefined) {
-            if (drv.phase !== undefined || (drv._prop !== 'w' && drv._prop !== 'h')) {
+            if (drv.phase !== undefined || (drv._prop !== 'w' && drv._prop !== 'h' && drv._prop !== 'd')) {
               drv._releaseDelta = 0;
             } else {
               const prevW = snapLastWorld.get(eid);
@@ -938,14 +1320,14 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
             osc = Math.exp(-drv.decay * dt) * (d0 * Math.cos(omega * dt) + ((drv.decay / omega) * d0 + drv.amp) * Math.sin(omega * dt));
           }
           const minScale = drv.minScale ?? 0.25;
-          if (drv._prop === 'h' || drv._prop === 'w') {
+          if (drv._prop === 'h' || drv._prop === 'w' || drv._prop === 'd') {
             const restMain = eSpec.rest[drv._prop];
             const prevMain = pose[drv._prop];
             const nextMain = Math.max(restMain * minScale, prevMain + osc);
             pose[drv._prop] = nextMain;
             elasticMoved.add(drv._prop);
             if (drv._releaseAnchorSide === 'end') {
-              const mainAxis = drv._prop === 'w' ? 'x' : 'y';
+              const mainAxis = drv._prop === 'w' ? 'x' : drv._prop === 'h' ? 'y' : 'z';
               const shift = prevMain - nextMain;
               pose[mainAxis] += shift;
               elasticOffset[mainAxis] += shift;
@@ -983,8 +1365,8 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
           managed.add(drv._prop);
         }
 
-        if (pose.w < 0 || pose.h < 0) {
-          throw rigError('C2V_RIG_SCHEMA', `Negative dimension on ${eid} at frame ${f}: w=${pose.w}, h=${pose.h}`);
+        if (pose.w < 0 || pose.h < 0 || pose.d < 0) {
+          throw rigError('C2V_RIG_SCHEMA', `Negative dimension on ${eid} at frame ${f}: w=${pose.w}, h=${pose.h}, d=${pose.d}`);
         }
 
         // 5b. Apply relations for this entity
@@ -1020,20 +1402,22 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
           const baseSrc = coupleRefSnap.has(rel.id) ? coupleRefSnap.get(rel.id) : srcVal;
           const val = (rel.refValue ?? 0) + rel.gain * (srcVal - baseSrc);
           if (!Number.isFinite(val)) throw rigError('C2V_RIG_SCHEMA', `Non-finite couple value in ${rel.id}`);
-          if ((rel._target.member === 'w' || rel._target.member === 'h') && val < 0) {
+          if ((rel._target.member === 'w' || rel._target.member === 'h' || rel._target.member === 'd') && val < 0) {
             throw rigError('C2V_RIG_SCHEMA', `Negative coupled dimension ${rel._target.member}=${val} in ${rel.id} at frame ${f}`);
           }
           claimDof(rel._target.member, rel.id, val);
           pose[rel._target.member] = val;
         };
 
-        // First: size/rotation couple BEFORE attach so attach aligns using the final coupled width/height/rotation!
+        // First: size/rotation couple BEFORE attach so attach aligns using the final coupled size & 3D rotation!
+        const isPosProp = m => m === 'x' || m === 'y' || m === 'z';
         for (const rel of activeCouples) {
-          if (rel._target.member === 'w' || rel._target.member === 'h' || rel._target.member === 'rotation') applyCouple(rel);
+          if (!isPosProp(rel._target.member)) applyCouple(rel);
         }
 
         // Second: attach (defer handoff jump check until AFTER frame convergence so entity declaration order NEVER matters!)
-        const preAttachX = pose.x, preAttachY = pose.y, preAttachRot = pose.rotation;
+        const preAttachX = pose.x, preAttachY = pose.y, preAttachZ = pose.z;
+        const preAttachRot = pose.rotation, preAttachRotX = pose.rotX, preAttachRotY = pose.rotY;
         const preAttachWorldPose = { ...pose };
         if (curAttach) {
           const pSpec = entities.get(curAttach.parent);
@@ -1051,7 +1435,7 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
             });
           } else if (!oldAttach && f > 0 && (curAttach.maxJump !== undefined || wasVisible)) {
             const preWorldPose = enteringLocalMotion
-              ? { ...snapLastWorld.get(eid), w: pose.w, h: pose.h }
+              ? { ...snapLastWorld.get(eid), w: pose.w, h: pose.h, d: pose.d }
               : preAttachWorldPose;
             pendingHandoffs.push({
               kind: 'enter',
@@ -1064,16 +1448,19 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
           const allowLocalDriver = Boolean(curAttach.localMotion);
           claimDof('x', curAttach.id, solved.x, !allowLocalDriver);
           claimDof('y', curAttach.id, solved.y, !allowLocalDriver);
+          claimDof('z', curAttach.id, solved.z, !allowLocalDriver);
           if ((curAttach.mode ?? 'rigid') === 'rigid' && curAttach.inheritRotation !== false) {
             claimDof('rotation', curAttach.id, solved.rotation, !allowLocalDriver);
+            if (solved.rotX !== 0 || pPose.rotX !== 0 || curAttach.rotXOffset) claimDof('rotX', curAttach.id, solved.rotX, !allowLocalDriver);
+            if (solved.rotY !== 0 || pPose.rotY !== 0 || curAttach.rotYOffset) claimDof('rotY', curAttach.id, solved.rotY, !allowLocalDriver);
           }
           Object.assign(pose, solved);
         }
         prevAttach.set(eid, curAttach);
 
-        // Third: remaining couple (x, y)
+        // Third: remaining couple (x, y, z)
         for (const rel of activeCouples) {
-          if (rel._target.member !== 'w' && rel._target.member !== 'h' && rel._target.member !== 'rotation') applyCouple(rel);
+          if (isPosProp(rel._target.member)) applyCouple(rel);
         }
 
         const activeSpans = activeRels.filter(r => r.type === 'span');
@@ -1082,10 +1469,10 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
         const applyAlign = (rel, axisFilter) => {
           const refPt = worldAnchor(entities.get(rel._ref.entity), poses.get(rel._ref.entity), rel._ref.member);
           const curPt = worldAnchor(eSpec, pose, rel._target.member);
-          const [ox, oy] = rel.offset ?? [0, 0];
+          const [ox = 0, oy = 0, oz = 0] = rel.offset ?? [0, 0, 0];
           const axes = rel.axes ?? 'xy';
           const mode = rel.mode ?? 'exact';
-          for (const [ax, off] of [['x', ox], ['y', oy]]) {
+          for (const [ax, off] of [['x', ox], ['y', oy], ['z', oz]]) {
             if (!axes.includes(ax) || !axisFilter(ax)) continue;
             const desiredAnchor = refPt[ax] + off;
             const delta = desiredAnchor - curPt[ax];
@@ -1101,7 +1488,7 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
             }
             if (apply) {
               claimDof(ax, rel.id, nextPos, mode === 'exact');
-              const rigidRefPt = worldAnchor(eSpec, { ...pose, w: bp.w, h: bp.h }, rel._target.member);
+              const rigidRefPt = worldAnchor(eSpec, { ...pose, w: bp.w, h: bp.h, d: bp.d }, rel._target.member);
               const rigidNextPos = pose[ax] + (desiredAnchor - rigidRefPt[ax]);
               pose[ax] = nextPos;
               elasticOffset[ax] = nextPos - rigidNextPos;
@@ -1109,12 +1496,16 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
           }
         };
 
-        // Fourth: cross-axis align BEFORE span so span evaluates its 2D transverse contact domain at the TRUE same-frame position!
+        // Fourth: cross-axis align BEFORE span so span evaluates its 3D transverse contact domain at the TRUE same-frame position!
         for (const rel of activeAligns) applyAlign(rel, ax => !spanAxes.has(ax));
 
-        // Fifth: span (2D transverse-overlap check + self-anchoring + separate force vs rebound non-penetration barrier + minScale infeasibility check)
+        // Fifth: span (3D transverse-overlap check + self-anchoring + separate force vs rebound non-penetration barrier + minScale infeasibility check)
         for (const rel of activeSpans) {
-          const restRigidPose = { x: bp.x, y: bp.y, w: eSpec.rest.w, h: eSpec.rest.h, rotation: bp.rotation };
+          const restRigidPose = {
+            x: bp.x, y: bp.y, z: bp.z,
+            w: eSpec.rest.w, h: eSpec.rest.h, d: eSpec.rest.d,
+            rotation: bp.rotation, rotX: bp.rotX, rotY: bp.rotY,
+          };
           const sSpec = entities.get(rel._start.entity);
           const sPose = rel._start.isSelf ? restRigidPose : poses.get(rel._start.entity);
           const eSpecEnd = entities.get(rel._end.entity);
@@ -1122,8 +1513,8 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
           const aStart = worldAnchor(sSpec, sPose, rel._start.member);
           const aEnd = worldAnchor(eSpecEnd, ePoseEnd, rel._end.member);
           const axis = rel.axis;
-          const crossAxis = axis === 'y' ? 'x' : 'y';
-          const mainDim = axis === 'y' ? 'h' : 'w';
+          const crossAxes = axis === 'x' ? ['y', 'z'] : axis === 'y' ? ['x', 'z'] : ['x', 'y'];
+          const mainDim = axis === 'y' ? 'h' : axis === 'z' ? 'd' : 'w';
           const crossDim = axis === 'y' ? 'w' : 'h';
           const crossPos = axis === 'y' ? 'x' : 'y';
           const restMain = eSpec.rest[mainDim];
@@ -1135,8 +1526,10 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
           let crossOverlap = true;
           if (requireOverlap) {
             const bEnt = poseBounds(eSpec, pose);
-            const okStart = rel._start.isSelf || boundsOverlapOnAxis(bEnt, poseBounds(sSpec, sPose), crossAxis);
-            const okEnd = rel._end.isSelf || boundsOverlapOnAxis(bEnt, poseBounds(eSpecEnd, ePoseEnd), crossAxis);
+            const bStart = rel._start.isSelf ? null : poseBounds(sSpec, sPose);
+            const bEnd = rel._end.isSelf ? null : poseBounds(eSpecEnd, ePoseEnd);
+            const okStart = !bStart || crossAxes.every(cax => boundsOverlapOnAxis(bEnt, bStart, cax));
+            const okEnd = !bEnd || crossAxes.every(cax => boundsOverlapOnAxis(bEnt, bEnd, cax));
             crossOverlap = okStart && okEnd;
           }
 
@@ -1191,7 +1584,10 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
             targetMain = Math.min(maxDim, Math.max(minDim, targetMain));
             const anchorSide = rel.anchorSide ?? (axis === 'y' ? 'end' : 'start');
             const crossAnchor = rel.crossAnchor ?? 'center';
-            const nextPos = anchorSide === 'end' ? aEnd[axis] - targetMain : aStart[axis];
+            const reversedExact = mode === 'exact' && signedGap < -EPS;
+            const nextPos = reversedExact
+              ? (anchorSide === 'end' ? aEnd[axis] : aStart[axis] - targetMain)
+              : (anchorSide === 'end' ? aEnd[axis] - targetMain : aStart[axis]);
             claimDof(mainDim, rel.id, targetMain);
             claimDof(axis, rel.id, nextPos);
             const oldAxisPos = pose[axis];
@@ -1230,27 +1626,43 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
 
         poses.set(eid, pose);
         managedMap.set(eid, managed);
-        lastWorldPose.set(eid, { x: pose.x, y: pose.y, w: pose.w, h: pose.h, rotation: pose.rotation });
+        lastWorldPose.set(eid, {
+          x: pose.x, y: pose.y, z: pose.z,
+          w: pose.w, h: pose.h, d: pose.d,
+          rotation: pose.rotation, rotX: pose.rotX, rotY: pose.rotY,
+        });
 
-        // Persist rigid pose (x, y, w, h, rotation) into basePose by subtracting only elasticOffset (zero drift, never blocks rigid motion!)
+        // Persist rigid pose (x, y, z, w, h, d, rotation, rotX, rotY) into basePose by subtracting only elasticOffset
         if (curAttach?.localMotion) {
           bp.x = preAttachX;
           bp.y = preAttachY;
+          bp.z = preAttachZ;
           if (!elasticMoved.has('w')) bp.w = pose.w;
           if (!elasticMoved.has('h')) bp.h = pose.h;
+          if (!elasticMoved.has('d')) bp.d = pose.d;
           bp.rotation = preAttachRot - elasticOffset.rotation;
+          bp.rotX = preAttachRotX - elasticOffset.rotX;
+          bp.rotY = preAttachRotY - elasticOffset.rotY;
         } else if (curAttach) {
           bp.x = pose.x + (pose.w - eSpec.rest.w) / 2;
           bp.y = pose.y + (pose.h - eSpec.rest.h) / 2;
+          bp.z = pose.z + (pose.d - eSpec.rest.d) / 2;
           if (!elasticMoved.has('w')) bp.w = pose.w;
           if (!elasticMoved.has('h')) bp.h = pose.h;
+          if (!elasticMoved.has('d')) bp.d = pose.d;
           bp.rotation = pose.rotation - elasticOffset.rotation;
+          bp.rotX = pose.rotX - elasticOffset.rotX;
+          bp.rotY = pose.rotY - elasticOffset.rotY;
         } else {
           bp.x = pose.x - elasticOffset.x;
           bp.y = pose.y - elasticOffset.y;
+          bp.z = pose.z - elasticOffset.z;
           if (!elasticMoved.has('w')) bp.w = pose.w;
           if (!elasticMoved.has('h')) bp.h = pose.h;
+          if (!elasticMoved.has('d')) bp.d = pose.d;
           bp.rotation = pose.rotation - elasticOffset.rotation;
+          bp.rotX = pose.rotX - elasticOffset.rotX;
+          bp.rotY = pose.rotY - elasticOffset.rotY;
         }
       }
 
@@ -1282,11 +1694,12 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
         const tol = cfg.tolerance ?? 2;
         const axis = cfg.axis ?? 'xy';
 
-        if (axis === 'x' || axis === 'y') {
-          const crossAxis = axis === 'x' ? 'y' : 'x';
+        if (axis === 'x' || axis === 'y' || axis === 'z') {
+          const crossAxes = axis === 'x' ? ['y', 'z'] : axis === 'y' ? ['x', 'z'] : ['x', 'y'];
+          const bA = poseBounds(entA, poseA), bB = poseBounds(entB, poseB);
           const crossOk = cfg.requireCrossOverlap === false
             ? true
-            : boundsOverlapOnAxis(poseBounds(entA, poseA), poseBounds(entB, poseB), crossAxis);
+            : crossAxes.every(cax => boundsOverlapOnAxis(bA, bB, cax));
           if (!crossOk) continue;
           const diff = pb[axis] - pa[axis];
           const prev = prevContactState.get(ev.spec.id);
@@ -1304,7 +1717,14 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
             contactCandidates.push({ ev, ra, rb, axis, tHit, overshootDiff });
           }
         } else {
-          if (Math.hypot(pb.x - pa.x, pb.y - pa.y) <= tol + EPS) {
+          const missingAxis = axis === 'xy' ? 'z' : axis === 'xz' ? 'y' : axis === 'yz' ? 'x' : null;
+          if (missingAxis && cfg.requireCrossOverlap !== false) {
+            if (!boundsOverlapOnAxis(poseBounds(entA, poseA), poseBounds(entB, poseB), missingAxis)) continue;
+          }
+          const dx = axis.includes('x') ? pb.x - pa.x : 0;
+          const dy = axis.includes('y') ? pb.y - pa.y : 0;
+          const dz = axis.includes('z') ? (pb.z ?? 0) - (pa.z ?? 0) : 0;
+          if (Math.hypot(dx, dy, dz) <= tol + EPS) {
             contactCandidates.push({ ev, ra, rb, axis, tHit: 1.0, overshootDiff: 0 });
           }
         }
@@ -1327,7 +1747,7 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
           ev.resolved = f;
           newlyResolvedEvent = true;
           const allStoppers = stopDriversByEvent.get(ev.spec.id) ?? [];
-          if (overshootDiff !== 0 && (axis === 'x' || axis === 'y')) {
+          if (overshootDiff !== 0 && (axis === 'x' || axis === 'y' || axis === 'z')) {
             const stoppers = allStoppers.filter(d => d._prop === axis);
             const chainA = attachAncestors(ra.entity);
             const chainB = attachAncestors(rb.entity);
@@ -1377,11 +1797,23 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
           ? Math.abs(pb.x - pa.x)
           : axis === 'y'
             ? Math.abs(pb.y - pa.y)
-            : Math.hypot(pb.x - pa.x, pb.y - pa.y);
-        const crossAxis = axis === 'x' ? 'y' : (axis === 'y' ? 'x' : null);
-        const crossOk = !crossAxis || cfg.requireCrossOverlap === false
+            : axis === 'z'
+              ? Math.abs((pb.z ?? 0) - (pa.z ?? 0))
+              : Math.hypot(
+                  axis.includes('x') ? pb.x - pa.x : 0,
+                  axis.includes('y') ? pb.y - pa.y : 0,
+                  axis.includes('z') ? (pb.z ?? 0) - (pa.z ?? 0) : 0
+                );
+        const crossAxes = axis === 'x' ? ['y', 'z']
+          : axis === 'y' ? ['x', 'z']
+          : axis === 'z' ? ['x', 'y']
+          : axis === 'xy' ? ['z']
+          : axis === 'xz' ? ['y']
+          : axis === 'yz' ? ['x'] : [];
+        const bA = poseBounds(entA, poseA), bB = poseBounds(entB, poseB);
+        const crossOk = !crossAxes.length || cfg.requireCrossOverlap === false
           ? true
-          : boundsOverlapOnAxis(poseBounds(entA, poseA), poseBounds(entB, poseB), crossAxis);
+          : crossAxes.every(cax => boundsOverlapOnAxis(bA, bB, cax));
         let st = contactProbe.get(id);
         if (!st) {
           st = { everCrossOverlap: false, minGapAny: Infinity, minGapAnyFrame: null, minGapCrossOk: Infinity, minGapCrossOkFrame: null, sampleAtMin: null };
@@ -1447,11 +1879,11 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
         const oldPSpec = entities.get(h.oldAttach.parent);
         const oldPPose = poses.get(h.oldAttach.parent);
         const childForGhost = h.oldAttach.localMotion
-          ? { ...h.preLocalPose, w: solved.w, h: solved.h }
-          : { x: 0, y: 0, w: solved.w, h: solved.h, rotation: solved.rotation };
+          ? { ...h.preLocalPose, w: solved.w, h: solved.h, d: solved.d }
+          : { x: 0, y: 0, z: 0, w: solved.w, h: solved.h, d: solved.d, rotation: solved.rotation, rotX: solved.rotX, rotY: solved.rotY };
         const ghost = solveAttachPose(eSpec, childForGhost, h.oldAttach, oldPSpec, oldPPose);
         const aOld = worldAnchor(eSpec, ghost, anchorName);
-        const jump = Math.hypot(aNew.x - aOld.x, aNew.y - aOld.y);
+        const jump = Math.hypot(aNew.x - aOld.x, aNew.y - aOld.y, (aNew.z ?? 0) - (aOld.z ?? 0));
         if (jump > maxJump + EPS) {
           recordDiag(
             `C2V_HANDOFF_JUMP:${h.eid}:${h.curAttach.id}`,
@@ -1464,7 +1896,7 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
         }
       } else if (h.kind === 'enter') {
         const aOld = worldAnchor(eSpec, h.preWorldPose, anchorName);
-        const jump = Math.hypot(aNew.x - aOld.x, aNew.y - aOld.y);
+        const jump = Math.hypot(aNew.x - aOld.x, aNew.y - aOld.y, (aNew.z ?? 0) - (aOld.z ?? 0));
         if (jump > maxJump + EPS) {
           recordDiag(
             `C2V_HANDOFF_JUMP:${h.eid}:${h.curAttach.id}`,
@@ -1483,14 +1915,15 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
       if (ev.resolved !== null || !ev.spec.on_contact) continue;
       const cfg = ev.spec.on_contact;
       const axis = cfg.axis ?? 'xy';
-      if (axis !== 'x' && axis !== 'y') continue;
+      if (axis !== 'x' && axis !== 'y' && axis !== 'z') continue;
       const ra = parseRef(cfg.a, entities), rb = parseRef(cfg.b, entities);
       const entA = entities.get(ra.entity), poseA = poses.get(ra.entity);
       const entB = entities.get(rb.entity), poseB = poses.get(rb.entity);
-      const crossAxis = axis === 'x' ? 'y' : 'x';
+      const crossAxes = axis === 'x' ? ['y', 'z'] : axis === 'y' ? ['x', 'z'] : ['x', 'y'];
+      const bA = poseBounds(entA, poseA), bB = poseBounds(entB, poseB);
       const crossOk = cfg.requireCrossOverlap === false
         ? true
-        : boundsOverlapOnAxis(poseBounds(entA, poseA), poseBounds(entB, poseB), crossAxis);
+        : crossAxes.every(cax => boundsOverlapOnAxis(bA, bB, cax));
       const diff = worldAnchor(entB, poseB, rb.member)[axis] - worldAnchor(entA, poseA, ra.member)[axis];
       prevContactState.set(ev.spec.id, { crossOk, diff });
     }
@@ -1517,7 +1950,18 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
         const onUnreachable = collectDiagnostics
           ? (err, excess) => diag.add(`C2V_UNREACHABLE:${limbId}:${rel.id}`, err, f, excess)
           : null;
-        frameLimbs[limbId] = solveReach(limbId, rel, f, rootPt, targetPt, onUnreachable);
+        const solvedLimb = solveReach(limbId, rel, f, rootPt, targetPt, onUnreachable, prevLimbState.get(limbId) ?? null);
+        frameLimbs[limbId] = solvedLimb;
+        const dxL = solvedLimb.end.x - solvedLimb.root.x;
+        const dzL = (solvedLimb.end.z ?? 0) - (solvedLimb.root.z ?? 0);
+        const hL = Math.hypot(dxL, dzL);
+        const prevL = prevLimbState.get(limbId);
+        prevLimbState.set(limbId, {
+          uxH: hL > 1e-6 ? dxL / hL : (prevL?.uxH ?? 1),
+          uzH: hL > 1e-6 ? dzL / hL : (prevL?.uzH ?? 0),
+          joint: solvedLimb.joint,
+          end: solvedLimb.end,
+        });
       }
     }
 
@@ -1540,9 +1984,64 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
       const activeLayer = prevAttach.get(eid)?.layer ?? null;
       frameEntities[eid] = freezeEntityFrame(entities.get(eid), poses.get(eid), st, vis, managedMap.get(eid), activeLayer);
     }
+
+    // 5g. Resolve optional declarative 3D camera pose for frame f
+    let frameCamera = null;
+    if (cameraSpec) {
+      const camState = { ...lastCamState };
+      const camWritten = new Map();
+      const evalCamKey = (d, keyIdx, v, ax) => {
+        if (typeof v === 'number') return v;
+        if (v === 'current') {
+          if (!d._currentSnap.has(keyIdx)) d._currentSnap.set(keyIdx, camState[d.target]);
+          return d._currentSnap.get(keyIdx);
+        }
+        const pt = worldAnchor(entities.get(v._to.entity), poses.get(v._to.entity), v._to.member);
+        return pt[ax] + (v.offset ?? 0);
+      };
+      for (const d of cameraSpec.drivers) {
+        const startF = d.startEvent === undefined ? 0 : resolveBound(d.startEvent, events, frames, false);
+        if (startF === null || f < startF) continue;
+        const stopF = d.stopEvent === undefined ? null : resolveBound(d.stopEvent, events, frames, true);
+        if (stopF !== null && f > stopF) continue;
+        if (d.when && !isWindowActive(d.when, f, events, frames)) continue;
+        if (camWritten.has(d.target)) {
+          const sources = [camWritten.get(d.target), d.id];
+          recordDiag(
+            `C2V_OVERCONSTRAINED:camera:${d.target}:${sources.join(',')}`,
+            rigError('C2V_OVERCONSTRAINED', `Multiple active camera drivers on camera.${d.target} at frame ${f}`,
+              { frame: f, entity: 'camera', dof: d.target, sources }),
+            f
+          );
+        }
+        const localT = d.startEvent === undefined ? f : f - startF;
+        const ax = d.target.includes('.') ? d.target.split('.')[1] : null;
+        const keys = d.keys;
+        let val;
+        if (localT <= keys[0][0]) val = evalCamKey(d, 0, keys[0][1], ax);
+        else if (localT >= keys.at(-1)[0]) val = evalCamKey(d, keys.length - 1, keys.at(-1)[1], ax);
+        else {
+          const j = keys.findIndex(([k]) => k >= localT);
+          const [a, va] = keys[j - 1], [b, vb, segEase] = keys[j];
+          const u = applyEasing((localT - a) / (b - a), segEase ?? d.easing ?? 'linear');
+          val = evalCamKey(d, j - 1, va, ax) + (evalCamKey(d, j, vb, ax) - evalCamKey(d, j - 1, va, ax)) * u;
+        }
+        camState[d.target] = val;
+        camWritten.set(d.target, d.id);
+      }
+      lastCamState = camState;
+      frameCamera = Object.freeze({
+        position: Object.freeze({ x: camState['position.x'], y: camState['position.y'], z: camState['position.z'] }),
+        target: Object.freeze({ x: camState['target.x'], y: camState['target.y'], z: camState['target.z'] }),
+        fov: camState.fov,
+        keepInFrame: Object.freeze([...cameraSpec.keepInFrame]),
+      });
+    }
+
     rawFrames[f] = {
       entities: Object.freeze(frameEntities),
       limbs: Object.freeze(frameLimbs),
+      camera: frameCamera,
     };
   }
 
@@ -1610,8 +2109,9 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
       const p1 = rawFrames[nextIdx].entities[eid].anchors.center;
       const vx = cleanZero(p1.x - p0.x);
       const vy = cleanZero(p1.y - p0.y);
-      const speed = cleanZero(Math.hypot(vx, vy));
-      frameEntitiesWithVel[eid] = Object.freeze({ ...cur, vx, vy, speed });
+      const vz = cleanZero((p1.z ?? 0) - (p0.z ?? 0));
+      const speed = cleanZero(Math.hypot(vx, vy, vz));
+      frameEntitiesWithVel[eid] = Object.freeze({ ...cur, vx, vy, vz, speed });
     }
     table[f] = Object.freeze({
       frame: f,
@@ -1619,6 +2119,7 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
       fps,
       entities: Object.freeze(frameEntitiesWithVel),
       limbs: rawFrames[f].limbs,
+      camera: rawFrames[f].camera,
       events: resolvedEvents,
       triggered: Object.freeze(triggered),
     });

@@ -6,16 +6,19 @@ import { parse as babelParse } from '@babel/parser';
 import { bundle } from '@remotion/bundler';
 import { chromium } from 'playwright-core';
 import { createServer } from 'node:http';
-import { createReadStream, existsSync, readFileSync } from 'node:fs';
+import { createReadStream, existsSync, readdirSync, readFileSync } from 'node:fs';
 import { cp, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { inflateSync } from 'node:zlib';
 import { digest, readJSON, safeAssetPath } from '../../../src/contracts.mjs';
 import { descriptor } from '../../../src/project.mjs';
 import { checkAudioClip, inspectAudioAsset } from '../../../src/audio-clock.mjs';
 import { checkMedia, probeMedia } from '../../../src/media.mjs';
 import { execFf } from '../../../src/ffbin.mjs';
 import { compileRig } from '../compile.mjs';
+import { DEFAULT_ENGINE, getEngineAdapter, resolveEngine } from '../engines/index.mjs';
 import {
   auditRigAgainstStoryboard,
   checkStoryboard,
@@ -24,6 +27,7 @@ import {
 import { CANONICAL_SAMPLE_RATE, decodeWavPcm16 } from '../audio-assets.mjs';
 import {
   AUDIO_EVENT_PREFIX,
+  classifyRigEvents,
   compileAudioPlan,
   expectedAudioAnchorEvents,
   findRealizersForL1Event,
@@ -32,6 +36,17 @@ import {
   validateAudioPlan,
 } from '../audio.mjs';
 import { scanBindings } from '../../../scripts/relation-probe/binding/scan.mjs';
+
+const REPO_NODE_MODULES = fileURLToPath(new URL('../../../node_modules', import.meta.url));
+export function repoWebpackOverride(config) {
+  return {
+    ...config,
+    resolve: {
+      ...config.resolve,
+      modules: [...(config.resolve?.modules ?? ['node_modules']), REPO_NODE_MODULES],
+    },
+  };
+}
 
 export const DEFAULT_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
@@ -189,11 +204,20 @@ const FORBIDDEN_CTORS = new Set(['Function', 'Audio', 'AudioContext', 'webkitAud
 const FORBIDDEN_GLOBALS = new Set(['window', 'globalThis', 'require', 'eval']);
 const FORBIDDEN_JSX_TAGS = new Set(['audio', 'video', 'Audio', 'Html5Audio', 'Video', 'OffthreadVideo']);
 
-export function checkSceneAudioFirewall(sceneCode) {
+export function checkSceneAudioFirewall(sceneCode, { engine = DEFAULT_ENGINE } = {}) {
   if (typeof sceneCode !== 'string') {
     return {
       ok: false,
       violations: [{ code: 'V1_SCENE_PARSE_ERROR', message: 'Scene source must be a string' }],
+    };
+  }
+  let allowedImports = ALLOWED_SCENE_IMPORTS;
+  try {
+    allowedImports = getEngineAdapter(engine).allowedSceneImports;
+  } catch (err) {
+    return {
+      ok: false,
+      violations: [{ code: 'V1_ENGINE_UNSUPPORTED', message: err.message }],
     };
   }
   let ast;
@@ -219,8 +243,8 @@ export function checkSceneAudioFirewall(sceneCode) {
   };
 
   const checkImportSource = (sourceVal, node) => {
-    if (!ALLOWED_SCENE_IMPORTS.has(sourceVal)) {
-      push('V1_SCENE_FORBIDDEN_IMPORT', `Forbidden import source in Scene.jsx: "${sourceVal}"`, node);
+    if (!allowedImports.has(sourceVal)) {
+      push('V1_SCENE_FORBIDDEN_IMPORT', `Forbidden import source in Scene.jsx (engine="${engine}"): "${sourceVal}"`, node);
       return false;
     }
     return true;
@@ -415,9 +439,47 @@ function inspectFrameGeometryAndSvg({ keys, stageWidth, stageHeight }) {
     ];
 
     let sceneBox = null;
+    let sceneBox3 = null;
     let coordSpace = 'stage';
+    const rawSceneBoxAttr =
+      n.getAttribute('data-c2v-scene-box') ??
+      n.querySelector?.(':scope > [data-c2v-scene-box]')?.getAttribute?.('data-c2v-scene-box') ??
+      null;
+    const rawSceneBox3Attr =
+      n.getAttribute('data-c2v-scene-box3') ??
+      n.querySelector?.(':scope > [data-c2v-scene-box3]')?.getAttribute?.('data-c2v-scene-box3') ??
+      null;
+    const rawStageBoxAttr =
+      n.getAttribute('data-c2v-raw-stage-box') ??
+      n.querySelector?.(':scope > [data-c2v-raw-stage-box]')?.getAttribute?.('data-c2v-raw-stage-box') ??
+      null;
+    const nearClipped =
+      n.getAttribute('data-c2v-near-clipped') === '1' ||
+      Boolean(n.querySelector?.(':scope > [data-c2v-near-clipped="1"]'));
+    let rawStageBox = null;
+    if (rawStageBoxAttr) {
+      const rp = rawStageBoxAttr.split(',').map(Number);
+      if (rp.length === 4 && rp.every(Number.isFinite)) rawStageBox = rp;
+    }
+    if (rawSceneBoxAttr) {
+      const parts = rawSceneBoxAttr.split(',').map(Number);
+      if (parts.length === 4 && parts.every(Number.isFinite) && (parts[2] > 0 || parts[3] > 0)) {
+        sceneBox = parts;
+        coordSpace = 'three_world_box3';
+      }
+    }
+    if (rawSceneBox3Attr) {
+      const p3 = rawSceneBox3Attr.split(',').map(Number);
+      if (p3.length === 6 && p3.every(Number.isFinite) && (p3[3] > 0 || p3[4] > 0 || p3[5] > 0)) {
+        sceneBox3 = p3;
+        if (!sceneBox) {
+          sceneBox = [p3[0], p3[1], p3[3], p3[4]];
+          coordSpace = 'three_world_box3';
+        }
+      }
+    }
     const inCamera = Boolean(cameraEl && cameraInv && cameraEl.contains(n));
-    if (inCamera && typeof n.getScreenCTM === 'function' && typeof n.getBBox === 'function') {
+    if (!sceneBox && inCamera && typeof n.getScreenCTM === 'function' && typeof n.getBBox === 'function') {
       const nodeCtm = n.getScreenCTM();
       if (validMatrix(nodeCtm)) {
         const b = n.getBBox();
@@ -457,14 +519,354 @@ function inspectFrameGeometryAndSvg({ keys, stageWidth, stageHeight }) {
       tag: n.localName,
       coordSpace,
       stageBox,
+      ...(rawStageBox ? { rawStageBox } : {}),
+      ...(nearClipped ? { nearClipped: true } : {}),
       sceneBox,
+      ...(sceneBox3 ? { sceneBox3, centerScene3D: [sceneBox3[0] + sceneBox3[3] / 2, sceneBox3[1] + sceneBox3[4] / 2, sceneBox3[2] + sceneBox3[5] / 2] } : {}),
       centerStage: [stageBox[0] + stageBox[2] / 2, stageBox[1] + stageBox[3] / 2],
       centerScene: [sceneBox[0] + sceneBox[2] / 2, sceneBox[1] + sceneBox[3] / 2],
     };
   }
 
+  // ---- Generic SVG Text & Container Layout Invariants (clipPath- & opacity-aware) ----
+  const textLayoutIssues = [];
+  const svgRoot = stage.querySelector('svg');
+  if (svgRoot) {
+    const toStageRect = r => [
+      (r.x - stageRect.x) * sx,
+      (r.y - stageRect.y) * sy,
+      r.width * sx,
+      r.height * sy,
+    ];
+    const intersectBoxes = (a, b) => {
+      const x1 = Math.max(a[0], b[0]);
+      const y1 = Math.max(a[1], b[1]);
+      const x2 = Math.min(a[0] + a[2], b[0] + b[2]);
+      const y2 = Math.min(a[1] + a[3], b[1] + b[3]);
+      const w = x2 - x1;
+      const h = y2 - y1;
+      return w > 0 && h > 0 ? [x1, y1, w, h] : null;
+    };
+    const parseColorAlpha = (val, elOpacity) => {
+      if (!val || val === 'none' || val === 'transparent') return 0;
+      const urlMatch = val.match(/url\(["']?#([^"')]+)["']?\)/);
+      if (urlMatch) {
+        const ref = document.getElementById(urlMatch[1]) || svgRoot.querySelector('#' + CSS.escape(urlMatch[1]));
+        if (!ref) return 0;
+        const stops = ref.querySelectorAll('stop');
+        if (!stops.length) return elOpacity;
+        let maxStop = 0;
+        for (const st of stops) {
+          const stCs = getComputedStyle(st);
+          const soAttr = st.getAttribute('stop-opacity');
+          const so = soAttr !== null ? parseFloat(soAttr) : parseFloat(stCs.stopOpacity || '1');
+          const sc = st.getAttribute('stop-color') || stCs.stopColor || '';
+          const rgbaM = sc.match(/rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\)/);
+          const cAlpha = rgbaM ? parseFloat(rgbaM[1]) : 1;
+          const eff = (Number.isFinite(so) ? so : 1) * (Number.isFinite(cAlpha) ? cAlpha : 1);
+          if (eff > maxStop) maxStop = eff;
+        }
+        return maxStop * elOpacity;
+      }
+      const rgbaM = val.match(/rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\)/);
+      if (rgbaM) {
+        const a = parseFloat(rgbaM[1]);
+        return (Number.isFinite(a) ? a : 1) * elOpacity;
+      }
+      return elOpacity;
+    };
+    const resolveClipBoxStage = el => {
+      let clipBox = null;
+      let cur = el;
+      while (cur && cur !== stage && cur.nodeType === 1) {
+        const attrCp = cur.getAttribute?.('clip-path') || '';
+        const cssCp = getComputedStyle(cur).clipPath || '';
+        const cpStr = attrCp.includes('url(') ? attrCp : cssCp;
+        const m = cpStr.match(/url\(["']?#([^"')]+)["']?\)/);
+        if (m) {
+          const cpEl = document.getElementById(m[1]) || svgRoot.querySelector('#' + CSS.escape(m[1]));
+          if (cpEl && typeof cur.getScreenCTM === 'function') {
+            const ctm = cur.getScreenCTM();
+            if (validMatrix(ctm)) {
+              const units = cpEl.getAttribute('clipPathUnits') || 'userSpaceOnUse';
+              let uBox = null;
+              if (units === 'objectBoundingBox') {
+                const er = cur.getBoundingClientRect();
+                if (er.width > 0 && er.height > 0) uBox = toStageRect(er);
+              } else {
+                const shapes = cpEl.querySelectorAll('rect,circle,ellipse,polygon,path,line,polyline');
+                let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+                for (const sh of shapes) {
+                  if (typeof sh.getBBox !== 'function') continue;
+                  try {
+                    const bb = sh.getBBox();
+                    if (![bb.x, bb.y, bb.width, bb.height].every(Number.isFinite)) continue;
+                    const sc = transformCorners(ctm, bb.x, bb.y, bb.width, bb.height);
+                    const stB = [
+                      (sc[0] - stageRect.x) * sx,
+                      (sc[1] - stageRect.y) * sy,
+                      sc[2] * sx,
+                      sc[3] * sy,
+                    ];
+                    minX = Math.min(minX, stB[0]);
+                    minY = Math.min(minY, stB[1]);
+                    maxX = Math.max(maxX, stB[0] + stB[2]);
+                    maxY = Math.max(maxY, stB[1] + stB[3]);
+                  } catch {
+                    // ignore unmeasurable clip child
+                  }
+                }
+                if (Number.isFinite(minX) && maxX > minX && maxY > minY) {
+                  uBox = [minX, minY, maxX - minX, maxY - minY];
+                }
+              }
+              if (uBox) {
+                clipBox = clipBox ? intersectBoxes(clipBox, uBox) : uBox;
+                if (!clipBox) return [0, 0, 0, 0];
+              }
+            }
+          }
+        }
+        cur = cur.parentElement;
+      }
+      return clipBox;
+    };
+    const effectiveVisibility = el => {
+      let op = 1;
+      let cur = el;
+      while (cur && cur !== stage && cur.nodeType === 1) {
+        const cs = getComputedStyle(cur);
+        if (cs.display === 'none' || cs.visibility === 'hidden') return 0;
+        const o = parseFloat(cs.opacity);
+        if (Number.isFinite(o)) op *= o;
+        if (op < 0.08) return 0;
+        cur = cur.parentElement;
+      }
+      return op;
+    };
+
+    const allSvgNodes = [...svgRoot.querySelectorAll('rect, text')].filter(
+      el => !el.closest('defs,clipPath,mask,symbol,pattern,marker')
+    );
+
+    const visibleRects = [];
+    const visibleTexts = [];
+
+    for (let domIndex = 0; domIndex < allSvgNodes.length; domIndex++) {
+      const el = allSvgNodes[domIndex];
+      const op = effectiveVisibility(el);
+      if (op < 0.12) continue;
+      const r = el.getBoundingClientRect();
+      if (![r.x, r.y, r.width, r.height].every(Number.isFinite) || r.width <= 0.5 || r.height <= 0.5) continue;
+      const rawBox = toStageRect(r);
+      const clipBox = resolveClipBoxStage(el);
+      const visBox = clipBox ? intersectBoxes(rawBox, clipBox) : rawBox;
+      if (!visBox || visBox[2] <= 0.5 || visBox[3] <= 0.5) continue;
+
+      const ownerNode = el.closest('[data-c2v-id]');
+      const ownerId = ownerNode && ownerNode.dataset.c2vId !== 'scene-root' && ownerNode.dataset.c2vId !== 'camera'
+        ? ownerNode.dataset.c2vId
+        : null;
+
+      if (el.localName === 'rect') {
+        if (visBox[2] < 16 || visBox[3] < 10) continue;
+        const cs = getComputedStyle(el);
+        const fillVal = el.getAttribute('fill') ?? cs.fill ?? '';
+        const fillOpAttr = el.getAttribute('fill-opacity');
+        const fillOp = fillOpAttr !== null ? parseFloat(fillOpAttr) : parseFloat(cs.fillOpacity || '1');
+        const effFillOpacity = parseColorAlpha(fillVal, op * (Number.isFinite(fillOp) ? fillOp : 1));
+        const strokeVal = el.getAttribute('stroke') ?? cs.stroke ?? 'none';
+        const strokeW = parseFloat(el.getAttribute('stroke-width') ?? cs.strokeWidth ?? '0');
+        const strokeOpAttr = el.getAttribute('stroke-opacity');
+        const strokeOp = strokeOpAttr !== null ? parseFloat(strokeOpAttr) : parseFloat(cs.strokeOpacity || '1');
+        const effStrokeOpacity = parseColorAlpha(strokeVal, op * (Number.isFinite(strokeOp) ? strokeOp : 1));
+        const hasStroke = effStrokeOpacity >= 0.15 && Number.isFinite(strokeW) && strokeW > 0;
+        if (!hasStroke && effFillOpacity < 0.15) continue;
+        visibleRects.push({
+          domIndex,
+          ownerId,
+          parentG: el.parentElement,
+          box: visBox,
+          hasStroke,
+          fillOpacity: effFillOpacity,
+          area: visBox[2] * visBox[3],
+        });
+      } else {
+        const txt = (el.textContent || '').trim();
+        if (!txt) continue;
+        // Trim SVG em-box leading & empty descender space proportionally to rendered box height
+        // so large headline numerals (e.g. 148px "4.4") above a subtitle never false-positive.
+        const hasDescender = /[gjpqy,;()[\]{}|]/.test(txt);
+        const padTop = visBox[3] * 0.14;
+        const padBottom = visBox[3] * (hasDescender ? 0.1 : 0.21);
+        const tightBox = [
+          visBox[0],
+          visBox[1] + padTop,
+          visBox[2],
+          Math.max(1, visBox[3] - padTop - padBottom),
+        ];
+        const clippedByAncestor = Boolean(
+          clipBox &&
+            (rawBox[0] < clipBox[0] - 1 ||
+              rawBox[1] < clipBox[1] - 1 ||
+              rawBox[0] + rawBox[2] > clipBox[0] + clipBox[2] + 1 ||
+              rawBox[1] + rawBox[3] > clipBox[1] + clipBox[3] + 1)
+        );
+        visibleTexts.push({
+          domIndex,
+          ownerId,
+          parentG: el.parentElement,
+          text: txt.slice(0, 60),
+          box: visBox,
+          tightBox,
+          area: tightBox[2] * tightBox[3],
+          clippedByAncestor,
+        });
+      }
+    }
+
+    // Identify primary container rect per owned entity (largest filled/stroked card rect >= 140x60)
+    const primaryCardByOwner = new Map();
+    for (const rr of visibleRects) {
+      if (!rr.ownerId || rr.box[2] < 140 || rr.box[3] < 60) continue;
+      if (rr.fillOpacity < 0.25 && !rr.hasStroke) continue;
+      // Exclude subtle drop-shadow rects (no stroke and shifted right/down compared to an equally-sized stroked/filled sibling)
+      const prev = primaryCardByOwner.get(rr.ownerId);
+      if (!prev || (rr.hasStroke && !prev.hasStroke && rr.area >= prev.area * 0.9) || rr.area > prev.area * 1.05) {
+        primaryCardByOwner.set(rr.ownerId, rr);
+      }
+    }
+
+    // Invariant A: Visible text-over-text overlap
+    for (let i = 0; i < visibleTexts.length; i++) {
+      const a = visibleTexts[i];
+      for (let j = i + 1; j < visibleTexts.length; j++) {
+        const b = visibleTexts[j];
+        // Exempt intentional drop-shadow text duplicate in same parent group
+        if (
+          a.parentG === b.parentG &&
+          a.text === b.text &&
+          Math.abs(a.box[0] - b.box[0]) <= 5 &&
+          Math.abs(a.box[1] - b.box[1]) <= 5
+        ) {
+          continue;
+        }
+        const inter = intersectBoxes(a.tightBox, b.tightBox);
+        if (!inter) continue;
+        const minArea = Math.min(a.area, b.area);
+        const ratio = minArea > 0 ? (inter[2] * inter[3]) / minArea : 0;
+        if (inter[2] >= 6 && inter[3] >= 5 && ratio >= 0.18) {
+          textLayoutIssues.push({
+            kind: 'text_overlap',
+            targets: [...new Set([a.ownerId, b.ownerId].filter(Boolean))],
+            textA: a.text,
+            textB: b.text,
+            overlapPx: [+inter[2].toFixed(1), +inter[3].toFixed(1)],
+            overlapRatio: +ratio.toFixed(3),
+          });
+        }
+      }
+    }
+
+    // Invariant B: Text straddling its enclosing pill/container border or spilling out bottom of a card container
+    const insideTextCountByOwner = new Map();
+    for (const t of visibleTexts) {
+      if (!t.ownerId) continue;
+      const card = primaryCardByOwner.get(t.ownerId);
+      if (!card || card.domIndex >= t.domIndex) continue;
+      const [rx, ry, rw, rh] = card.box;
+      const [tx, ty, tw, th] = t.tightBox;
+      if (tx >= rx - 2 && tx + tw <= rx + rw + 2 && ty >= ry - 2 && ty + th <= ry + rh + 2) {
+        insideTextCountByOwner.set(t.ownerId, (insideTextCountByOwner.get(t.ownerId) ?? 0) + 1);
+      }
+    }
+
+    for (const t of visibleTexts) {
+      if (t.clippedByAncestor) continue;
+      const [tx, ty, tw, th] = t.tightBox;
+      const tcy = ty + th / 2;
+
+      // B1: Right/left border straddle across a stroked pill/box rect in the same owner or parentG
+      let flaggedBorder = false;
+      for (const rr of visibleRects) {
+        if (rr.domIndex >= t.domIndex) continue;
+        const sameScope =
+          (t.ownerId && rr.ownerId === t.ownerId) ||
+          (!t.ownerId && !rr.ownerId && rr.parentG === t.parentG);
+        if (!sameScope) continue;
+        const [rx, ry, rw, rh] = rr.box;
+        if (rw < 40 || rh < 16) continue;
+        const isPrimaryCard = Boolean(t.ownerId && primaryCardByOwner.get(t.ownerId) === rr);
+        if (!rr.hasStroke && !isPrimaryCard) continue;
+        if (!isPrimaryCard && rh > Math.max(th * 3.5, 80)) continue;
+        if (tcy <= ry + 1 || tcy >= ry + rh - 1) continue;
+        const inter = intersectBoxes(t.tightBox, rr.box);
+        if (!inter || inter[2] < 8 || inter[3] < 6) continue;
+        const overflowRight = tx + tw - (rx + rw);
+        const overflowLeft = rx - tx;
+        if (overflowRight >= 6 || overflowLeft >= 6) {
+          textLayoutIssues.push({
+            kind: 'text_border_clip',
+            subkind: overflowRight >= 6 ? 'right_straddle' : 'left_straddle',
+            targets: t.ownerId ? [t.ownerId] : [],
+            text: t.text,
+            overflowPx: +Math.max(overflowRight, overflowLeft).toFixed(1),
+          });
+          flaggedBorder = true;
+          break;
+        }
+      }
+      if (flaggedBorder) continue;
+
+      // B2: Vertical overflow out the bottom of a card container that already holds >=1 text inside
+      if (t.ownerId && (insideTextCountByOwner.get(t.ownerId) ?? 0) >= 1) {
+        const card = primaryCardByOwner.get(t.ownerId);
+        if (card && card.domIndex < t.domIndex) {
+          const [rx, ry, rw, rh] = card.box;
+          const cardBottom = ry + rh;
+          const horizAligned = tx >= rx - 8 && tx + tw <= rx + rw + 8;
+          const overflowBottom = ty + th - cardBottom;
+          if (horizAligned && overflowBottom >= 6 && ty < cardBottom + 200) {
+            textLayoutIssues.push({
+              kind: 'text_border_clip',
+              subkind: ty < cardBottom - 2 ? 'bottom_straddle' : 'card_bottom_spill',
+              targets: [t.ownerId],
+              text: t.text,
+              overflowPx: +overflowBottom.toFixed(1),
+            });
+          }
+        }
+      }
+    }
+
+    // Invariant C: Later-painted opaque rect from another entity/group covering visible text
+    for (const t of visibleTexts) {
+      for (const rr of visibleRects) {
+        if (rr.domIndex <= t.domIndex) continue;
+        if (rr.fillOpacity < 0.65 || rr.box[2] < 60 || rr.box[3] < 36) continue;
+        if (t.ownerId && rr.ownerId && t.ownerId === rr.ownerId) continue;
+        if (rr.parentG === t.parentG) continue;
+        const inter = intersectBoxes(t.tightBox, rr.box);
+        if (!inter) continue;
+        const ratio = t.area > 0 ? (inter[2] * inter[3]) / t.area : 0;
+        if ((inter[2] >= 8 && inter[3] >= 6 && ratio >= 0.2) || (inter[2] >= 24 && inter[3] >= 8)) {
+          textLayoutIssues.push({
+            kind: 'text_occluded',
+            targets: [...new Set([rr.ownerId, t.ownerId].filter(Boolean))],
+            text: t.text,
+            occluderId: rr.ownerId,
+            overlapPx: [+inter[2].toFixed(1), +inter[3].toFixed(1)],
+            overlapRatio: +ratio.toFixed(3),
+          });
+          break;
+        }
+      }
+    }
+  }
+
   return {
     nanIssues,
+    textLayoutIssues,
     cameraPresent: Boolean(cameraEl),
     cameraMatrix: cameraCtm ? [cameraCtm.a, cameraCtm.b, cameraCtm.c, cameraCtm.d, cameraCtm.e, cameraCtm.f] : null,
     boxes,
@@ -499,7 +901,15 @@ export async function openProjectCaptureSession(projectDir, { chromePath, browse
   };
 
   try {
-    await bundle({ entryPoint, rootDir: dir, publicDir, outDir: out, enableCaching: false, gitSource: null });
+    await bundle({
+      entryPoint,
+      rootDir: dir,
+      publicDir,
+      outDir: out,
+      enableCaching: false,
+      gitSource: null,
+      webpackOverride: repoWebpackOverride,
+    });
     web = await serveBundleDir(await realpath(out));
     const activeBrowser =
       browser ?? (ownedBrowser = await chromium.launch({ executablePath: resolveChromePath(chromePath), headless: true }));
@@ -717,7 +1127,21 @@ export function verifyV1Integrity(projectDir) {
     };
   }
 
-  // 1. Five SHA-256 hashes (brief, storyboard, rigPlan, rig-compile.js, rig-wrappers.js)
+  // 1. Five base SHA-256 hashes (+ engine runtime hash when using non-SVG engine such as `three`)
+  let engine = DEFAULT_ENGINE;
+  let engineAdapter = getEngineAdapter(DEFAULT_ENGINE);
+  try {
+    engine = resolveEngine(direction.engine ?? direction.storyboard?.engine ?? DEFAULT_ENGINE);
+    engineAdapter = getEngineAdapter(engine);
+  } catch (err) {
+    diagnostics.push({
+      code: 'V1_ENGINE_UNSUPPORTED',
+      severity: 'critical',
+      layer: 'L1_L2_integrity',
+      message: err.message,
+    });
+  }
+
   const compileSrc = readFileSync(join(projectDir, 'rig-compile.js'), 'utf8');
   const wrappersSrc = readFileSync(join(projectDir, 'rig-wrappers.js'), 'utf8');
   const declaredHashes = direction.hashes && typeof direction.hashes === 'object' ? direction.hashes : {};
@@ -730,9 +1154,26 @@ export function verifyV1Integrity(projectDir) {
     wrappers: digest(wrappersSrc),
   };
 
+  const hashFields = ['brief', 'storyboard', 'rigPlan', 'compiler', 'wrappers'];
+  if (engineAdapter.runtimeFile) {
+    const rtPath = join(projectDir, engineAdapter.runtimeFile.fileName);
+    if (!existsSync(rtPath)) {
+      diagnostics.push({
+        code: 'V1_PROJECT_MISSING_FILES',
+        severity: 'critical',
+        layer: 'L1_L2_integrity',
+        missingFiles: [engineAdapter.runtimeFile.fileName],
+        message: `Missing required engine runtime file for engine="${engine}": ${engineAdapter.runtimeFile.fileName}`,
+      });
+    } else {
+      computedHashes[engineAdapter.runtimeFile.hashKey] = digest(readFileSync(rtPath, 'utf8'));
+    }
+    hashFields.push(engineAdapter.runtimeFile.hashKey);
+  }
+
   const hashChecks = {};
   let hashesOk = true;
-  for (const field of ['brief', 'storyboard', 'rigPlan', 'compiler', 'wrappers']) {
+  for (const field of hashFields) {
     const expected = typeof declaredHashes[field] === 'string' ? declaredHashes[field] : null;
     const actual = computedHashes[field];
     const ok = Boolean(expected && actual && expected === actual);
@@ -842,7 +1283,7 @@ export function verifyV1Integrity(projectDir) {
 
   // 5b. AST Scene Firewall (blocks private audio/video/staticFile/window/direction imports)
   const sceneSrc = readFileSync(join(projectDir, 'Scene.jsx'), 'utf8');
-  const sceneFirewall = checkSceneAudioFirewall(sceneSrc);
+  const sceneFirewall = checkSceneAudioFirewall(sceneSrc, { engine });
   if (!sceneFirewall.ok) {
     for (const v of sceneFirewall.violations) {
       diagnostics.push({
@@ -1245,22 +1686,139 @@ export function selectVerificationFrames(direction, compiled = null, { maxFrames
     }
   }
 
-  // Tier 3: independently recomputed event frames (never reading direction.compiledEvents!)
+  // Tier 3A: L2-derived active resize/morph & high-motion transition midpoint frames
+  // Ensures V1 DOM checks and V2 blind visual audits inspect dynamic morphs (card shrinking,
+  // panel resizing, squash/stretch, cross-stage sweeps) rather than only steady-state holds.
+  const morphMidpoints = [];
+  const motionMidpoints = [];
+  if (compiled && totalFrames >= 5) {
+    const entityIds = (compiled.order ?? Object.keys(compiled(0)?.entities ?? [])).filter(id => id !== 'camera');
+    const stageSpan = Math.max(
+      direction?.brief?.delivery?.width ?? 1920,
+      direction?.brief?.delivery?.height ?? 1080,
+      1000
+    );
+    const resizeActive = new Uint8Array(totalFrames);
+    const motionActive = new Uint8Array(totalFrames);
+    const frameResizeScore = new Float64Array(totalFrames);
+    const frameMotionScore = new Float64Array(totalFrames);
+
+    let prevSnap = compiled(0);
+    for (let f = 1; f < totalFrames; f++) {
+      const currSnap = compiled(f);
+      let maxResize = 0;
+      let maxMove = 0;
+      for (const id of entityIds) {
+        const a = prevSnap?.entities?.[id];
+        const b = currSnap?.entities?.[id];
+        if (!a || !b || a.visible === false || b.visible === false) continue;
+        if (!a.point && !b.point) {
+          const rw = Math.max(20, a.rest?.w || Math.max(a.w, b.w, 1));
+          const rh = Math.max(20, a.rest?.h || Math.max(a.h, b.h, 1));
+          const rd = Math.max(20, a.rest?.d || Math.max(a.d ?? 0, b.d ?? 0, 1));
+          const rRate =
+            Math.abs(b.w - a.w) / rw +
+            Math.abs(b.h - a.h) / rh +
+            (a.rest?.d > 0 || (a.d ?? 0) > 0 || (b.d ?? 0) > 0 ? Math.abs((b.d ?? 0) - (a.d ?? 0)) / rd : 0);
+          if (rRate > maxResize) maxResize = rRate;
+        }
+        const mRate = Math.hypot(b.x - a.x, b.y - a.y, (b.z ?? 0) - (a.z ?? 0)) / stageSpan;
+        if (mRate > maxMove) maxMove = mRate;
+      }
+      for (const limbId of Object.keys(currSnap?.limbs ?? {})) {
+        const la = prevSnap?.limbs?.[limbId];
+        const lb = currSnap?.limbs?.[limbId];
+        if (!la || !lb || la.visible === false || lb.visible === false) continue;
+        const mRate = Math.hypot(lb.end.x - la.end.x, lb.end.y - la.end.y, (lb.end.z ?? 0) - (la.end.z ?? 0)) / stageSpan;
+        if (mRate > maxMove) maxMove = mRate;
+      }
+      if (prevSnap?.camera?.position && currSnap?.camera?.position) {
+        const ca = prevSnap.camera.position;
+        const cb = currSnap.camera.position;
+        const camRate = Math.hypot(cb.x - ca.x, cb.y - ca.y, (cb.z ?? 0) - (ca.z ?? 0)) / (stageSpan * 2);
+        if (camRate > maxMove) maxMove = camRate;
+      }
+      frameResizeScore[f] = maxResize;
+      frameMotionScore[f] = maxMove;
+      if (maxResize >= 0.005) resizeActive[f] = 1;
+      if (maxMove >= 0.006) motionActive[f] = 1;
+      prevSnap = currSnap;
+    }
+
+    const collectIntervals = (flags, scores, minLen, minIntegrated) => {
+      const intervals = [];
+      let start = -1;
+      let gap = 0;
+      for (let f = 1; f < totalFrames; f++) {
+        if (flags[f]) {
+          if (start < 0) start = f;
+          gap = 0;
+        } else if (start >= 0) {
+          gap++;
+          if (gap > 3) {
+            const end = f - gap;
+            intervals.push([start, end]);
+            start = -1;
+            gap = 0;
+          }
+        }
+      }
+      if (start >= 0) intervals.push([start, totalFrames - 1 - gap]);
+
+      const out = [];
+      for (const [a, b] of intervals) {
+        if (b - a + 1 < minLen) continue;
+        let integrated = 0;
+        for (let f = a; f <= b; f++) integrated += scores[f];
+        if (integrated < minIntegrated) continue;
+        const mid = Math.floor((a + b) / 2);
+        out.push({ frame: mid, start: a, end: b, score: integrated });
+      }
+      out.sort((x, y) => y.score - x.score || x.frame - y.frame);
+      return out;
+    };
+
+    morphMidpoints.push(...collectIntervals(resizeActive, frameResizeScore, 4, 0.15));
+    motionMidpoints.push(...collectIntervals(motionActive, frameMotionScore, 4, 0.06));
+  }
+
+  const minDist = f => {
+    let best = Infinity;
+    for (const s of selected) {
+      const d = Math.abs(f - s);
+      if (d < best) best = d;
+    }
+    return best;
+  };
+
+  // Reserve up to half of remaining slots (at least 1 when available) for L2 resize/morph midpoints
+  // spaced cleanly from already-selected beat midpoints, before distributing remaining slots to events.
+  if (selected.size < cap && morphMidpoints.length > 0) {
+    const morphBudget = Math.min(morphMidpoints.length, Math.max(1, Math.ceil((cap - selected.size) / 2)));
+    let addedMorph = 0;
+    const candidates = morphMidpoints.filter(c => !selected.has(c.frame) && minDist(c.frame) >= 6);
+    while (addedMorph < morphBudget && selected.size < cap && candidates.length > 0) {
+      // Balance morph magnitude and spacing from existing picks so transitions across distinct beats are covered
+      candidates.sort((a, b) => {
+        const scoreA = Math.min(minDist(a.frame), 120) * (0.5 + Math.min(a.score, 2));
+        const scoreB = Math.min(minDist(b.frame), 120) * (0.5 + Math.min(b.score, 2));
+        return scoreB - scoreA || a.frame - b.frame;
+      });
+      const pick = candidates.shift();
+      if (!selected.has(pick.frame) && minDist(pick.frame) >= 6) {
+        selected.add(pick.frame);
+        addedMorph++;
+      }
+    }
+  }
+
+  // Tier 3B: independently recomputed event frames (never reading direction.compiledEvents!)
   const rawEvents = compiled?.events ?? {};
   const eventFrames = [...new Set(Object.values(rawEvents))]
     .filter(f => Number.isInteger(f) && f >= 0 && f < totalFrames && !selected.has(f))
     .sort((a, b) => a - b);
 
   if (selected.size < cap && eventFrames.length > 0) {
-    const minDist = f => {
-      let best = Infinity;
-      for (const s of selected) {
-        const d = Math.abs(f - s);
-        if (d < best) best = d;
-      }
-      return best;
-    };
-
     // Round-robin across beats first so event frames are distributed evenly across all beats
     const beatBuckets = beats.map(b => eventFrames.filter(f => f >= b.start && f < b.end));
     let added = true;
@@ -1285,6 +1843,18 @@ export function selectVerificationFrames(direction, compiled = null, { maxFrames
     }
   }
 
+  // Tier 3C: fill any remaining unused budget from high-motion transition midpoints
+  if (selected.size < cap && motionMidpoints.length > 0) {
+    const remaining = motionMidpoints
+      .map(m => m.frame)
+      .filter(f => !selected.has(f) && minDist(f) >= 6);
+    while (selected.size < cap && remaining.length > 0) {
+      remaining.sort((a, b) => minDist(b) - minDist(a) || a - b);
+      const next = remaining.shift();
+      if (!selected.has(next) && minDist(next) >= 6) selected.add(next);
+    }
+  }
+
   return [...selected].sort((a, b) => a - b);
 }
 
@@ -1303,6 +1873,7 @@ export function isKeyVisibleInRig(key, snap) {
     return isKeyVisibleInRig(own, snap);
   }
   if (Object.hasOwn(entities, key)) return entities[key]?.visible !== false;
+  if (Object.hasOwn(limbs, key)) return limbs[key]?.visible !== false;
   const prefix = key + '.';
   const ownedEnts = Object.keys(entities).filter(k => k.startsWith(prefix));
   const ownedLimbs = Object.keys(limbs).filter(k => k.startsWith(prefix));
@@ -1329,6 +1900,7 @@ export async function verifyV1Dom(
     session = null,
     extraFrames = [],
     scanAllAudioFrames = false,
+    checkTextLayout = true,
   } = {}
 ) {
   const dirData = direction ?? readJSON(join(projectDir, 'direction.json'));
@@ -1378,6 +1950,8 @@ export async function verifyV1Dom(
     const bindingFailures = [];
     const offstageLeaks = [];
     const nanIssues = [];
+    const textLayoutIssues = [];
+    const frustumClipIssues = [];
     let totalExpectedVisibleChecks = 0;
     let locatedCount = 0;
 
@@ -1385,7 +1959,7 @@ export async function verifyV1Dom(
       const f = raw.frame;
       const beat = dirData.storyboard.beats.find(b => f >= b.start && f < b.end) ?? null;
       const snap = comp(f);
-      const { bindings, nanIssues: frameNans, cameraPresent, cameraMatrix, boxes } = raw.data;
+      const { bindings, nanIssues: frameNans, textLayoutIssues: frameTextIssues = [], cameraPresent, cameraMatrix, boxes } = raw.data;
       const expectedVisible = [];
       const expectedOffstage = [];
 
@@ -1404,6 +1978,7 @@ export async function verifyV1Dom(
         bindings,
         boxes,
         nanIssues: frameNans,
+        textLayoutIssues: frameTextIssues,
       };
       allSamplesMap.set(f, sampleObj);
 
@@ -1412,6 +1987,11 @@ export async function verifyV1Dom(
 
       for (const n of frameNans) {
         nanIssues.push({ frame: f, ...n });
+      }
+      if (checkTextLayout) {
+        for (const ti of frameTextIssues) {
+          textLayoutIssues.push({ frame: f, beatId: beat?.id ?? null, ...ti });
+        }
       }
 
       const bindingByKey = new Map(bindings.map(b => [b.key, b]));
@@ -1447,6 +2027,50 @@ export async function verifyV1Dom(
           });
         }
       }
+
+      // Optional declarative L2 camera.keepInFrame frustum check (uses unclamped rawStageBox & nearClipped when available!)
+      const keepInFrame = snap?.camera?.keepInFrame ?? [];
+      if (keepInFrame.length > 0 && targetFrameSet.has(f)) {
+        const sw = capture.stage.width;
+        const sh = capture.stage.height;
+        for (const k of keepInFrame) {
+          if (!isKeyVisibleInRig(k, snap)) continue;
+          const b = raw.data?.boxes?.[k];
+          const frustumBox = b?.rawStageBox ?? b?.stageBox ?? null;
+          if (!b || !Array.isArray(frustumBox)) {
+            frustumClipIssues.push({ frame: f, key: k, reason: 'missing_or_clipped_outside_frustum' });
+            continue;
+          }
+          const [bx, by, bw, bh] = frustumBox;
+          const clippedEdge =
+            Boolean(b.nearClipped) ||
+            bw <= 4 || bh <= 4 || bx < -4 || by < -4 || bx + bw > sw + 4 || by + bh > sh + 4;
+          if (clippedEdge) {
+            frustumClipIssues.push({
+              frame: f,
+              key: k,
+              stageBox: b.stageBox.map(v => +v.toFixed(1)),
+              rawStageBox: frustumBox.map(v => +v.toFixed(1)),
+              ...(b.nearClipped ? { nearClipped: true } : {}),
+              reason: b.nearClipped ? 'clipped_by_camera_near_plane' : 'outside_or_degenerate_in_camera_frustum',
+            });
+          }
+        }
+      }
+    }
+
+    if (frustumClipIssues.length > 0) {
+      diagnostics.push({
+        code: 'V1_DOM_CAMERA_FRUSTUM_CLIP',
+        severity: 'major',
+        layer: 'L2_relation',
+        count: frustumClipIssues.length,
+        examples: frustumClipIssues.slice(0, 10),
+        message: `Declarative camera.keepInFrame entity clipped/missing from frustum (${frustumClipIssues
+          .slice(0, 5)
+          .map(x => `${x.key}@f${x.frame}`)
+          .join(', ')})`,
+      });
     }
 
     if (nanIssues.length > 0) {
@@ -1496,6 +2120,59 @@ export async function verifyV1Dom(
           status: g.status,
           frames: g.frames,
           message: `Offstage entity/part "${g.key}" leaked into DOM (status="${g.status}") on frame(s) [${g.frames.join(', ')}]`,
+        });
+      }
+    }
+
+    if (checkTextLayout && textLayoutIssues.length > 0) {
+      const byKind = {
+        text_overlap: [],
+        text_border_clip: [],
+        text_occluded: [],
+      };
+      for (const ti of textLayoutIssues) {
+        if (byKind[ti.kind]) byKind[ti.kind].push(ti);
+      }
+      if (byKind.text_overlap.length > 0) {
+        const framesHit = [...new Set(byKind.text_overlap.map(x => x.frame))].sort((a, b) => a - b);
+        const targets = [...new Set(byKind.text_overlap.flatMap(x => x.targets ?? []))];
+        diagnostics.push({
+          code: 'V1_DOM_TEXT_OVERLAP',
+          severity: 'major',
+          layer: 'L3_drawing',
+          targets,
+          frames: framesHit,
+          count: byKind.text_overlap.length,
+          examples: byKind.text_overlap.slice(0, 8),
+          message: `Detected ${byKind.text_overlap.length} visible text-over-text overlap(s) on frame(s) [${framesHit.join(', ')}]`,
+        });
+      }
+      if (byKind.text_border_clip.length > 0) {
+        const framesHit = [...new Set(byKind.text_border_clip.map(x => x.frame))].sort((a, b) => a - b);
+        const targets = [...new Set(byKind.text_border_clip.flatMap(x => x.targets ?? []))];
+        diagnostics.push({
+          code: 'V1_DOM_TEXT_BORDER_CLIP',
+          severity: 'major',
+          layer: 'L3_drawing',
+          targets,
+          frames: framesHit,
+          count: byKind.text_border_clip.length,
+          examples: byKind.text_border_clip.slice(0, 8),
+          message: `Detected ${byKind.text_border_clip.length} text container overflow / border-clip violation(s) on frame(s) [${framesHit.join(', ')}]`,
+        });
+      }
+      if (byKind.text_occluded.length > 0) {
+        const framesHit = [...new Set(byKind.text_occluded.map(x => x.frame))].sort((a, b) => a - b);
+        const targets = [...new Set(byKind.text_occluded.flatMap(x => x.targets ?? []))];
+        diagnostics.push({
+          code: 'V1_DOM_TEXT_OCCLUDED',
+          severity: 'major',
+          layer: 'L3_drawing',
+          targets,
+          frames: framesHit,
+          count: byKind.text_occluded.length,
+          examples: byKind.text_occluded.slice(0, 8),
+          message: `Detected ${byKind.text_occluded.length} visible text element(s) occluded by a later-painted opaque panel/card on frame(s) [${framesHit.join(', ')}]`,
         });
       }
     }
@@ -1606,6 +2283,8 @@ export async function verifyV1Dom(
       nanIssues.length === 0 &&
       bindingFailures.length === 0 &&
       offstageLeaks.length === 0 &&
+      frustumClipIssues.length === 0 &&
+      (!checkTextLayout || textLayoutIssues.length === 0) &&
       (!audioClearanceReport || audioClearanceReport.ok);
 
     return {
@@ -1616,6 +2295,8 @@ export async function verifyV1Dom(
       declaredKeys,
       evidenceIssues: capture.evidenceIssues,
       nanIssues,
+      textLayoutIssues,
+      frustumClipIssues,
       bindingSummary: {
         totalExpectedVisibleChecks,
         locatedCount,
@@ -1642,20 +2323,46 @@ function rigNodeBoundsAtFrame(snap, key) {
   if (Object.hasOwn(snap.entities ?? {}, key)) {
     const e = snap.entities[key];
     if (e.visible === false) return null;
-    const c = [e.anchors.topLeft, e.anchors.topRight, e.anchors.bottomLeft, e.anchors.bottomRight];
-    const x0 = Math.min(c[0].x, c[1].x, c[2].x, c[3].x);
-    const x1 = Math.max(c[0].x, c[1].x, c[2].x, c[3].x);
-    const y0 = Math.min(c[0].y, c[1].y, c[2].y, c[3].y);
-    const y1 = Math.max(c[0].y, c[1].y, c[2].y, c[3].y);
+    // Exact 8-vertex 3D rotated AABB via affine box half-axis vectors (valid for arbitrary rotX/rotY/rotation & pivot!)
+    const center = e.anchors.center;
+    const vx = {
+      x: (e.anchors.right.x - e.anchors.left.x) * 0.5,
+      y: (e.anchors.right.y - e.anchors.left.y) * 0.5,
+      z: ((e.anchors.right.z ?? 0) - (e.anchors.left.z ?? 0)) * 0.5,
+    };
+    const vy = {
+      x: (e.anchors.bottom.x - e.anchors.top.x) * 0.5,
+      y: (e.anchors.bottom.y - e.anchors.top.y) * 0.5,
+      z: ((e.anchors.bottom.z ?? 0) - (e.anchors.top.z ?? 0)) * 0.5,
+    };
+    const vz =
+      e.anchors.front && e.anchors.back
+        ? {
+            x: (e.anchors.front.x - e.anchors.back.x) * 0.5,
+            y: (e.anchors.front.y - e.anchors.back.y) * 0.5,
+            z: ((e.anchors.front.z ?? 0) - (e.anchors.back.z ?? 0)) * 0.5,
+          }
+        : { x: 0, y: 0, z: 0 };
+    const hx = Math.abs(vx.x) + Math.abs(vy.x) + Math.abs(vz.x);
+    const hy = Math.abs(vx.y) + Math.abs(vy.y) + Math.abs(vz.y);
+    const hz = Math.abs(vx.z) + Math.abs(vy.z) + Math.abs(vz.z);
+    const cx = center.x;
+    const cy = center.y;
+    const cz = center.z ?? 0;
     return {
       kind: 'entity',
-      x0,
-      y0,
-      w: x1 - x0,
-      h: y1 - y0,
-      cx: (x0 + x1) / 2,
-      cy: (y0 + y1) / 2,
+      x0: cx - hx,
+      y0: cy - hy,
+      z0: cz - hz,
+      w: hx * 2,
+      h: hy * 2,
+      d: hz * 2,
+      cx,
+      cy,
+      cz,
       rotation: e.rotation ?? 0,
+      rotX: e.rotX ?? 0,
+      rotY: e.rotY ?? 0,
       state: e.state ?? null,
     };
   }
@@ -1667,15 +2374,22 @@ function rigNodeBoundsAtFrame(snap, key) {
     const x1 = Math.max(pts[0].x, pts[1].x, pts[2].x);
     const y0 = Math.min(pts[0].y, pts[1].y, pts[2].y);
     const y1 = Math.max(pts[0].y, pts[1].y, pts[2].y);
+    const z0 = Math.min(pts[0].z ?? 0, pts[1].z ?? 0, pts[2].z ?? 0);
+    const z1 = Math.max(pts[0].z ?? 0, pts[1].z ?? 0, pts[2].z ?? 0);
     return {
       kind: 'limb',
       x0,
       y0,
+      z0,
       w: x1 - x0,
       h: y1 - y0,
+      d: z1 - z0,
       cx: (x0 + x1) / 2,
       cy: (y0 + y1) / 2,
+      cz: (z0 + z1) / 2,
       rotation: 0,
+      rotX: 0,
+      rotY: 0,
       state: null,
     };
   }
@@ -1728,7 +2442,7 @@ function cloneAndPerturbRigPlan(rigPlan, entityId, prop, delta, driverIdFilter =
   const ent = (cloned.entities ?? []).find(e => e.id === entityId);
   if (!ent) return null;
 
-  const isSize = prop === 'w' || prop === 'h';
+  const isSize = prop === 'w' || prop === 'h' || prop === 'd';
   if (!driverIdFilter) {
     if (isSize) {
       if (ent.point === true || !(ent.rest?.[prop] > 0)) return null;
@@ -1852,10 +2566,12 @@ export function generateCounterfactualProbes(rigPlan, compiled = null, { maxProb
       const rootPert = rigNodeBoundsAtFrame(pertSnap, entityId);
       const rootDx = rootBase && rootPert ? rootPert.cx - rootBase.cx : 0;
       const rootDy = rootBase && rootPert ? rootPert.cy - rootBase.cy : 0;
+      const rootDz = rootBase && rootPert ? (rootPert.cz ?? 0) - (rootBase.cz ?? 0) : 0;
       const rootDw = rootBase && rootPert ? rootPert.w - rootBase.w : 0;
       const rootDh = rootBase && rootPert ? rootPert.h - rootBase.h : 0;
-      const rootMag = Math.hypot(rootDx, rootDy);
-      const rootSizeMag = Math.hypot(rootDw, rootDh);
+      const rootDd = rootBase && rootPert ? (rootPert.d ?? 0) - (rootBase.d ?? 0) : 0;
+      const rootMag = Math.hypot(rootDx, rootDy, rootDz);
+      const rootSizeMag = Math.hypot(rootDw, rootDh, rootDd);
 
       // Root must actually be affected at this frame
       if (rootBase && rootMag < 4 && rootSizeMag < 4) continue;
@@ -1875,31 +2591,39 @@ export function generateCounterfactualProbes(rigPlan, compiled = null, { maxProb
         }
         const dx = pb.cx - bb.cx;
         const dy = pb.cy - bb.cy;
+        const dz = (pb.cz ?? 0) - (bb.cz ?? 0);
         const dw = pb.w - bb.w;
         const dh = pb.h - bb.h;
-        const drot = pb.rotation - bb.rotation;
-        const mag = Math.hypot(dx, dy);
+        const dd = (pb.d ?? 0) - (bb.d ?? 0);
+        const drot = Math.max(
+          Math.abs(pb.rotation - bb.rotation),
+          Math.abs((pb.rotX ?? 0) - (bb.rotX ?? 0)),
+          Math.abs((pb.rotY ?? 0) - (bb.rotY ?? 0))
+        );
+        const mag = Math.hypot(dx, dy, dz);
 
         // Coupled downstream target: must be reachable in dependency graph and have meaningful predicted center shift
         const minShift = bb.kind === 'limb' ? 8 : 6;
-        if (downstreamSet.has(k) && mag >= minShift && Math.abs(drot) < 5) {
+        if (downstreamSet.has(k) && mag >= minShift && drot < 5) {
           coupledTargets.push({
             key: k,
             kind: bb.kind,
             dx: +dx.toFixed(3),
             dy: +dy.toFixed(3),
+            ...(Math.abs(dz) > 1e-6 || prop === 'z' || prop === 'd' ? { dz: +dz.toFixed(3) } : {}),
             mag: +mag.toFixed(3),
             dw: +dw.toFixed(3),
             dh: +dh.toFixed(3),
             baseBox: [bb.x0, bb.y0, bb.w, bb.h],
             perturbedBox: [pb.x0, pb.y0, pb.w, pb.h],
           });
-        } else if (mag <= 0.5 && Math.abs(dw) <= 0.5 && Math.abs(dh) <= 0.5 && Math.abs(drot) <= 0.5) {
+        } else if (mag <= 0.5 && Math.abs(dw) <= 0.5 && Math.abs(dh) <= 0.5 && Math.abs(dd) <= 0.5 && drot <= 0.5) {
           controlTargets.push({
             key: k,
             kind: bb.kind,
             dx: +dx.toFixed(3),
             dy: +dy.toFixed(3),
+            ...(prop === 'z' || prop === 'd' ? { dz: +dz.toFixed(3) } : {}),
             mag: +mag.toFixed(3),
             baseBox: [bb.x0, bb.y0, bb.w, bb.h],
             perturbedBox: [pb.x0, pb.y0, pb.w, pb.h],
@@ -1958,6 +2682,11 @@ export function generateCounterfactualProbes(rigPlan, compiled = null, { maxProb
     };
   };
 
+  const rigHas3D =
+    (rigPlan.entities ?? []).some(e => (e.z ?? 0) !== 0 || (e.rest?.d ?? 0) > 0 || (e.rotX ?? 0) !== 0 || (e.rotY ?? 0) !== 0) ||
+    (rigPlan.relations ?? []).some(r => String(r.axes ?? r.axis ?? '').includes('z') || (r.plane && r.plane !== 'xy')) ||
+    (rigPlan.drivers ?? []).some(d => typeof d.target === 'string' && /\.(z|d|rotX|rotY)$/.test(d.target));
+
   for (const entityId of rankedUpstreams) {
     const spec = entitySpecById.get(entityId);
     if (!spec) continue;
@@ -1965,8 +2694,10 @@ export function generateCounterfactualProbes(rigPlan, compiled = null, { maxProb
       { prop: 'x', deltas: [24, -24, 12, -12] },
       { prop: 'y', deltas: [24, -24, 12, -12] },
     ];
+    if (rigHas3D) propsToTry.push({ prop: 'z', deltas: [24, -24, 12, -12] });
     if (!spec.point && spec.rest?.h > 0) propsToTry.push({ prop: 'h', deltas: [20, -20, 12, -12] });
     if (!spec.point && spec.rest?.w > 0) propsToTry.push({ prop: 'w', deltas: [20, -20, 12, -12] });
+    if (rigHas3D && !spec.point && spec.rest?.d > 0) propsToTry.push({ prop: 'd', deltas: [20, -20, 12, -12] });
 
     for (const { prop, deltas } of propsToTry) {
       let failedLargerDelta = null;
@@ -2015,9 +2746,11 @@ export function generateCounterfactualProbes(rigPlan, compiled = null, { maxProb
 
   if (!allCandidates.length) return [];
 
-  // Greedily pick up to maxProbes maximizing newly covered downstream targets & distinct upstream roots/beats
+  // Greedily pick up to maxProbes maximizing newly covered downstream targets, distinct roots/beats,
+  // and axis diversity (ensuring 3D rigs include at least one depth z/d probe when available).
   const selected = [];
   const usedRoots = new Set();
+  const usedProps = new Set();
   const coveredTargets = new Set();
   const usedBeats = new Set();
   const beatOfFrame = f => storyboard?.beats?.find(b => f >= b.start && f < b.end)?.id ?? null;
@@ -2025,6 +2758,7 @@ export function generateCounterfactualProbes(rigPlan, compiled = null, { maxProb
   const pickBest = requireNewRoot => {
     let bestIdx = -1;
     let bestEffectiveScore = -Infinity;
+    const hasDepthProbe = selected.some(s => s.prop === 'z' || s.prop === 'd');
     for (let i = 0; i < allCandidates.length; i++) {
       const c = allCandidates[i];
       if (selected.includes(c)) continue;
@@ -2032,7 +2766,9 @@ export function generateCounterfactualProbes(rigPlan, compiled = null, { maxProb
       const newTargets = c.coupledTargets.filter(t => !coveredTargets.has(t.key)).length;
       const beatId = beatOfFrame(c.testFrame);
       const newBeatBonus = beatId && !usedBeats.has(beatId) ? 20 : 0;
-      const eff = c.score + newTargets * 22 + newBeatBonus;
+      const newPropBonus = !usedProps.has(c.prop) ? 24 : 0;
+      const depthBonus = rigHas3D && !hasDepthProbe && (c.prop === 'z' || c.prop === 'd') ? 45 : 0;
+      const eff = c.score + newTargets * 22 + newBeatBonus + newPropBonus + depthBonus;
       if (eff > bestEffectiveScore) {
         bestEffectiveScore = eff;
         bestIdx = i;
@@ -2042,6 +2778,7 @@ export function generateCounterfactualProbes(rigPlan, compiled = null, { maxProb
     const chosen = allCandidates[bestIdx];
     selected.push(chosen);
     usedRoots.add(chosen.rootEntity);
+    usedProps.add(chosen.prop);
     for (const t of chosen.coupledTargets) coveredTargets.add(t.key);
     const beatId = beatOfFrame(chosen.testFrame);
     if (beatId) usedBeats.add(beatId);
@@ -2206,18 +2943,29 @@ export async function verifyV1Counterfactual(
             continue;
           }
 
+          const use3D = Boolean(
+            pertBoxObj.centerScene3D &&
+            baseBoxObj.centerScene3D &&
+            (t.dz !== undefined || probe.prop === 'z' || probe.prop === 'd')
+          );
           const actualDx = pertBoxObj.centerScene[0] - baseBoxObj.centerScene[0];
           const actualDy = pertBoxObj.centerScene[1] - baseBoxObj.centerScene[1];
-          const actualMag = Math.hypot(actualDx, actualDy);
-          const errorPx = Math.hypot(actualDx - t.dx, actualDy - t.dy);
+          const actualDz = use3D ? pertBoxObj.centerScene3D[2] - baseBoxObj.centerScene3D[2] : 0;
+          const expDz = t.dz ?? 0;
+          const actualMag = use3D ? Math.hypot(actualDx, actualDy, actualDz) : Math.hypot(actualDx, actualDy);
+          const errorPx = use3D
+            ? Math.hypot(actualDx - t.dx, actualDy - t.dy, actualDz - expDz)
+            : Math.hypot(actualDx - t.dx, actualDy - t.dy);
           const tolerancePx = Math.max(5, 0.25 * t.mag);
           const ok = errorPx <= tolerancePx;
 
           coupledMeasurements.push({
             key: t.key,
             kind: t.kind,
-            expectedDelta: { dx: t.dx, dy: t.dy, mag: t.mag },
-            actualDelta: { dx: +actualDx.toFixed(3), dy: +actualDy.toFixed(3), mag: +actualMag.toFixed(3) },
+            expectedDelta: use3D ? { dx: t.dx, dy: t.dy, dz: expDz, mag: t.mag } : { dx: t.dx, dy: t.dy, mag: t.mag },
+            actualDelta: use3D
+              ? { dx: +actualDx.toFixed(3), dy: +actualDy.toFixed(3), dz: +actualDz.toFixed(3), mag: +actualMag.toFixed(3) }
+              : { dx: +actualDx.toFixed(3), dy: +actualDy.toFixed(3), mag: +actualMag.toFixed(3) },
             errorPx: +errorPx.toFixed(3),
             tolerancePx: +tolerancePx.toFixed(3),
             coordSpace: pertBoxObj.coordSpace,
@@ -2252,16 +3000,24 @@ export async function verifyV1Counterfactual(
           const baseBoxObj = baseSample?.boxes?.[c.key];
           const pertBoxObj = pertData?.boxes?.[c.key];
           if (!baseBoxObj || !pertBoxObj) continue;
+          const use3D = Boolean(
+            pertBoxObj.centerScene3D &&
+            baseBoxObj.centerScene3D &&
+            (c.dz !== undefined || probe.prop === 'z' || probe.prop === 'd')
+          );
           const actualDx = pertBoxObj.centerScene[0] - baseBoxObj.centerScene[0];
           const actualDy = pertBoxObj.centerScene[1] - baseBoxObj.centerScene[1];
-          const actualMag = Math.hypot(actualDx, actualDy);
+          const actualDz = use3D ? pertBoxObj.centerScene3D[2] - baseBoxObj.centerScene3D[2] : 0;
+          const actualMag = use3D ? Math.hypot(actualDx, actualDy, actualDz) : Math.hypot(actualDx, actualDy);
           const maxDriftPx = 2.5;
           const ok = actualMag <= maxDriftPx;
 
           controlMeasurements.push({
             key: c.key,
             kind: c.kind,
-            actualDelta: { dx: +actualDx.toFixed(3), dy: +actualDy.toFixed(3), mag: +actualMag.toFixed(3) },
+            actualDelta: use3D
+              ? { dx: +actualDx.toFixed(3), dy: +actualDy.toFixed(3), dz: +actualDz.toFixed(3), mag: +actualMag.toFixed(3) }
+              : { dx: +actualDx.toFixed(3), dy: +actualDy.toFixed(3), mag: +actualMag.toFixed(3) },
             maxDriftPx,
             coordSpace: pertBoxObj.coordSpace,
             ok,
@@ -2405,12 +3161,18 @@ export function verifyV1AudioCounterfactual(direction, compiled = null) {
 
     let foundProbe = null;
     const deltas = [24, -24, 48, -48, 80, -80, 120, -120];
+    const rigHas3D =
+      (rigPlan.entities ?? []).some(e => (e.z ?? 0) !== 0 || (e.rest?.d ?? 0) > 0 || (e.rotX ?? 0) !== 0 || (e.rotY ?? 0) !== 0) ||
+      (rigPlan.events ?? []).some(ev => String(ev.on_contact?.axis ?? '').includes('z')) ||
+      (rigPlan.drivers ?? []).some(d => typeof d.target === 'string' && /\.(z|d|rotX|rotY)$/.test(d.target));
     outer: for (const entityId of allEntityIds) {
       const spec = entitySpecById.get(entityId);
       if (!spec) continue;
       const props = ['x', 'y'];
+      if (rigHas3D) props.push('z');
       if (!spec.point && spec.rest?.w > 0) props.push('w');
       if (!spec.point && spec.rest?.h > 0) props.push('h');
+      if (rigHas3D && !spec.point && spec.rest?.d > 0) props.push('d');
 
       const scopes = [
         null,
@@ -2713,6 +3475,644 @@ function rmsDbfs(arr) {
   return r <= 1e-9 ? -120 : +(20 * Math.log10(r)).toFixed(2);
 }
 
+function decodeRgbPngMinimal(buf) {
+  let pos = 8;
+  let w = 0;
+  let h = 0;
+  let colorType = 0;
+  const idats = [];
+  while (pos < buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.toString('ascii', pos + 4, pos + 8);
+    const data = buf.subarray(pos + 8, pos + 8 + len);
+    if (type === 'IHDR') {
+      w = data.readUInt32BE(0);
+      h = data.readUInt32BE(4);
+      colorType = data[9];
+    } else if (type === 'IDAT') {
+      idats.push(data);
+    }
+    pos += 12 + len;
+  }
+  const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : 1;
+  const stride = w * bpp;
+  const raw = inflateSync(Buffer.concat(idats));
+  const outBuf = Buffer.alloc(h * stride);
+  const paeth = (a, b, c) => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a);
+    const pb = Math.abs(p - b);
+    const pc = Math.abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+  };
+  for (let y = 0; y < h; y++) {
+    const filter = raw[y * (stride + 1)];
+    const src = y * (stride + 1) + 1;
+    const dst = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const val = raw[src + x];
+      const a = x >= bpp ? outBuf[dst + x - bpp] : 0;
+      const b = y > 0 ? outBuf[dst - stride + x] : 0;
+      const c = x >= bpp && y > 0 ? outBuf[dst - stride + x - bpp] : 0;
+      outBuf[dst + x] =
+        (filter === 0
+          ? val
+          : filter === 1
+            ? val + a
+            : filter === 2
+              ? val + b
+              : filter === 3
+                ? val + ((a + b) >> 1)
+                : val + paeth(a, b, c)) & 255;
+    }
+  }
+  outBuf.width = w;
+  outBuf.height = h;
+  outBuf.bpp = bpp;
+  return outBuf;
+}
+
+// ============================================================================
+// V1-Temporal: Unified Spatial-Tile Signal Continuity & Cross-Modal Verifier
+// ============================================================================
+// Treats the rendered video as a 4x3 spatial-tile visual motion-rate field M(t, tile)
+// (with global mean m(t)) aligned against declared structural clocks E (beats + rig events).
+// One unified Hampel local-median outlier + physical reversibility + spatial-support continuity model partitions:
+//   1. Reversible transient spikes (global or tile-localized, span 1..2f) -> V1B_VIDEO_FLICKER
+//   2. Irreversible spatially-coherent repeated step clusters OR periodic freeze-frame stutter -> V1B_TEMPORAL_STEP_JITTER
+//   3. Dynamic AV event windows (t in E_dyn) lacking static change OR moving-camera temporal innovation -> V1B_AV_EVENT_FROZEN_VISUAL
+function temporalMedian(arr) {
+  if (!arr.length) return 0;
+  const s = [...arr].sort((a, b) => a - b);
+  const mid = s.length >> 1;
+  return s.length % 2 ? s[mid] : 0.5 * (s[mid - 1] + s[mid]);
+}
+
+export function extractTemporalContext(direction, compiled = null) {
+  const declared = new Set();
+  const declaredEventSet = new Set();
+  for (const b of direction?.storyboard?.beats ?? []) {
+    if (Number.isInteger(b?.start)) declared.add(b.start);
+    if (Number.isInteger(b?.end)) declared.add(b.end);
+  }
+  // Always independently recompute events from rigPlan (never trust receiptOnly wrapper blindly!)
+  let resolvedEvents = compiled?.events ?? null;
+  if (!resolvedEvents && direction?.rigPlan) {
+    try {
+      resolvedEvents = compileRig(direction.rigPlan).events;
+    } catch {
+      resolvedEvents = null;
+    }
+  }
+  if (!resolvedEvents && direction?.compiledEvents) {
+    const rawEv = direction.compiledEvents.events ?? direction.compiledEvents;
+    if (rawEv && typeof rawEv === 'object') resolvedEvents = rawEv;
+  }
+  if (resolvedEvents && typeof resolvedEvents === 'object') {
+    for (const f of Object.values(resolvedEvents)) {
+      if (Number.isInteger(f)) {
+        declared.add(f);
+        declaredEventSet.add(f);
+      }
+    }
+  }
+
+  const dynamicAvEvents = [];
+  if (direction?.rigPlan && resolvedEvents) {
+    const { dynamicEvents } = classifyRigEvents(direction.rigPlan);
+    const cuesByEventKey = new Map();
+    for (const clip of direction?.audioPlan?.clips ?? []) {
+      const ev = clip?.trigger?.event;
+      const offset = Number.isInteger(clip?.trigger?.offsetFrames) ? clip.trigger.offsetFrames : 0;
+      if (typeof ev === 'string' && dynamicEvents.has(ev) && Number.isInteger(resolvedEvents[ev])) {
+        const frame = resolvedEvents[ev] + offset;
+        const key = `${ev}@${frame}`;
+        if (!cuesByEventKey.has(key)) cuesByEventKey.set(key, { eventId: ev, frame, cueIds: [] });
+        cuesByEventKey.get(key).cueIds.push(clip.cueId ?? clip.id);
+      }
+    }
+    for (const entry of cuesByEventKey.values()) {
+      dynamicAvEvents.push(entry);
+    }
+  }
+
+  return {
+    declaredFrames: [...declared].sort((a, b) => a - b),
+    declaredEventFrames: [...declaredEventSet].sort((a, b) => a - b),
+    dynamicAvEvents,
+  };
+}
+
+export async function verifyV1Temporal(
+  mediaPath,
+  {
+    scale = '96:54',
+    spikeMadThreshold = 5.0,
+    twoFrameSpikeThreshold = 8.0,
+    tileSpikeMadThreshold = 18.0,
+    tileTwoFrameSpikeThreshold = 24.0,
+    spanMadCeiling = 3.0,
+    spanRatioCeiling = 0.35,
+    stepMadMin = 3.0,
+    tileStepMadMin = 10.0,
+    stepRatioMin = 3.0,
+    tileStepRatioMin = 4.0,
+    stepNeighborRatio = 2.5,
+    stepReversibilityMin = 0.6,
+    stepClusterMaxGap = 18,
+    stepClusterMinCount = 3,
+    declaredFrameMargin = 2,
+    avResponseMinMad = 0.05,
+    declaredFrames = [],
+    declaredEventFrames = [],
+    dynamicAvEvents = [],
+    checkStepJitter = true,
+    checkAvEventResponse = true,
+    fps = 30,
+  } = {}
+) {
+  const absMedia = resolve(mediaPath);
+  const diagnostics = [];
+  if (!existsSync(absMedia)) {
+    diagnostics.push({
+      code: 'V1B_MEDIA_MISSING',
+      severity: 'critical',
+      layer: 'L3_drawing',
+      message: `Rendered video file not found: ${absMedia}`,
+    });
+    return {
+      ok: false,
+      verdict: 'fail',
+      totalFrames: 0,
+      flickerCount: 0,
+      flickers: [],
+      stepJitterCount: 0,
+      stepJitterClusters: [],
+      undeclaredStepFrames: [],
+      avEventResponses: [],
+      diagnostics,
+    };
+  }
+
+  const tmp = await mkdtemp(join(tmpdir(), 'c2v-v1b-video-'));
+  try {
+    execFf('ffmpeg', ['-y', '-v', 'error', '-i', absMedia, '-vf', `scale=${scale}`, join(tmp, 'f%05d.png')]);
+    const files = readdirSync(tmp)
+      .filter(f => f.endsWith('.png'))
+      .sort();
+    const imgs = files.map(f => decodeRgbPngMinimal(readFileSync(join(tmp, f))));
+    const TILE_COLS = 4;
+    const TILE_ROWS = 3;
+    const NUM_TILES = TILE_COLS * TILE_ROWS;
+
+    const mad = (a, b) => {
+      const len = Math.min(a.length, b.length);
+      let s = 0;
+      for (let i = 0; i < len; i++) s += Math.abs(a[i] - b[i]);
+      return len > 0 ? s / len : 0;
+    };
+
+    const tileMadAll = (a, b) => {
+      const w = a.width || 96;
+      const h = a.height || 54;
+      const bpp = a.bpp || 3;
+      const out = new Float64Array(NUM_TILES);
+      const cnt = new Uint32Array(NUM_TILES);
+      for (let y = 0; y < h; y++) {
+        const ty = Math.min(TILE_ROWS - 1, Math.floor((y * TILE_ROWS) / h));
+        const rowOff = y * w * bpp;
+        for (let x = 0; x < w; x++) {
+          const tx = Math.min(TILE_COLS - 1, Math.floor((x * TILE_COLS) / w));
+          const tIdx = ty * TILE_COLS + tx;
+          const off = rowOff + x * bpp;
+          let s = 0;
+          for (let c = 0; c < bpp; c++) s += Math.abs(a[off + c] - b[off + c]);
+          out[tIdx] += s;
+          cnt[tIdx] += bpp;
+        }
+      }
+      for (let t = 0; t < NUM_TILES; t++) out[t] = cnt[t] > 0 ? out[t] / cnt[t] : 0;
+      return out;
+    };
+
+    const totalFrames = imgs.length;
+    const m = new Array(totalFrames).fill(0);
+    const tileM = new Array(totalFrames);
+    tileM[0] = new Float64Array(NUM_TILES);
+    for (let f = 1; f < totalFrames; f++) {
+      const tm = tileMadAll(imgs[f], imgs[f - 1]);
+      tileM[f] = tm;
+      let sum = 0;
+      for (let t = 0; t < NUM_TILES; t++) sum += tm[t];
+      m[f] = sum / NUM_TILES;
+    }
+
+    const declaredEventSet = new Set(declaredEventFrames);
+
+    // 1. Reversible transient spikes (span = 1 or 2, global OR tile-localized)
+    const localBaselineAt = (center, tIdx = -1) => {
+      const nb = [];
+      for (let k = Math.max(1, center - 5); k <= Math.min(totalFrames - 1, center + 5); k++) {
+        if (Math.abs(k - center) <= 2) continue;
+        nb.push(tIdx >= 0 ? tileM[k][tIdx] : m[k]);
+      }
+      return temporalMedian(nb);
+    };
+    const flickers = [];
+    const transientFrameSet = new Set();
+    for (let f = 1; f < totalFrames - 1; f++) {
+      // Allow deliberate 1-frame impact flashes strictly on an exact declared rig event frame
+      if (declaredEventSet.has(f)) continue;
+      const dPrev = m[f];
+      const dNext = m[f + 1];
+      const dSpan = mad(imgs[f - 1], imgs[f + 1]);
+      const adaptiveCeil = Math.max(spanMadCeiling, localBaselineAt(f) * 3.0);
+      const spanLimit = Math.min(adaptiveCeil, Math.min(dPrev, dNext) * spanRatioCeiling);
+      if (dPrev > spikeMadThreshold && dNext > spikeMadThreshold && dSpan < spanLimit) {
+        flickers.push({
+          frame: f,
+          span: 1,
+          scope: 'global',
+          timeSec: +(f / fps).toFixed(3),
+          dPrev: +dPrev.toFixed(2),
+          dNext: +dNext.toFixed(2),
+          dSpan: +dSpan.toFixed(2),
+        });
+        transientFrameSet.add(f);
+        continue;
+      }
+      // Tile-localized 1-frame drop/corruption check
+      let bestTile = -1;
+      let bestMinPair = 0;
+      for (let t = 0; t < NUM_TILES; t++) {
+        const pairMin = Math.min(tileM[f][t], tileM[f + 1][t]);
+        if (pairMin > bestMinPair) {
+          bestMinPair = pairMin;
+          bestTile = t;
+        }
+      }
+      if (bestTile >= 0 && bestMinPair > tileSpikeMadThreshold) {
+        const tSpanAll = tileMadAll(imgs[f - 1], imgs[f + 1]);
+        const tPrev = tileM[f][bestTile];
+        const tNext = tileM[f + 1][bestTile];
+        const tSpan = tSpanAll[bestTile];
+        const tBase = localBaselineAt(f, bestTile);
+        const tCeil = Math.max(spanMadCeiling * 1.5, tBase * 3.0);
+        const tSpanLimit = Math.min(tCeil, Math.min(tPrev, tNext) * spanRatioCeiling);
+        if (tSpan < tSpanLimit) {
+          flickers.push({
+            frame: f,
+            span: 1,
+            scope: `tile:${bestTile}`,
+            timeSec: +(f / fps).toFixed(3),
+            dPrev: +tPrev.toFixed(2),
+            dNext: +tNext.toFixed(2),
+            dSpan: +tSpan.toFixed(2),
+          });
+          transientFrameSet.add(f);
+        }
+      }
+    }
+    for (let f = 1; f < totalFrames - 2; f++) {
+      if (transientFrameSet.has(f) || transientFrameSet.has(f + 1)) continue;
+      const dIn = m[f];
+      const dOut = m[f + 2];
+      const dSpan2 = mad(imgs[f - 1], imgs[f + 2]);
+      const adaptiveCeil2 = Math.max(spanMadCeiling, localBaselineAt(f) * 4.5);
+      const spanLimit2 = Math.min(adaptiveCeil2, Math.min(dIn, dOut) * spanRatioCeiling);
+      if (dIn > twoFrameSpikeThreshold && dOut > twoFrameSpikeThreshold && dSpan2 < spanLimit2) {
+        flickers.push({
+          frame: f,
+          span: 2,
+          scope: 'global',
+          timeSec: +(f / fps).toFixed(3),
+          dPrev: +dIn.toFixed(2),
+          dNext: +dOut.toFixed(2),
+          dSpan: +dSpan2.toFixed(2),
+        });
+        transientFrameSet.add(f);
+        transientFrameSet.add(f + 1);
+        continue;
+      }
+      let bestTile = -1;
+      let bestMinPair = 0;
+      for (let t = 0; t < NUM_TILES; t++) {
+        const pairMin = Math.min(tileM[f][t], tileM[f + 2][t]);
+        if (pairMin > bestMinPair) {
+          bestMinPair = pairMin;
+          bestTile = t;
+        }
+      }
+      if (bestTile >= 0 && bestMinPair > tileTwoFrameSpikeThreshold) {
+        const tSpan2All = tileMadAll(imgs[f - 1], imgs[f + 2]);
+        const tIn = tileM[f][bestTile];
+        const tOut = tileM[f + 2][bestTile];
+        const tSpan2 = tSpan2All[bestTile];
+        const tBase = localBaselineAt(f, bestTile);
+        const tCeil2 = Math.max(spanMadCeiling * 1.5, tBase * 4.5);
+        const tSpanLimit2 = Math.min(tCeil2, Math.min(tIn, tOut) * spanRatioCeiling);
+        if (tSpan2 < tSpanLimit2) {
+          flickers.push({
+            frame: f,
+            span: 2,
+            scope: `tile:${bestTile}`,
+            timeSec: +(f / fps).toFixed(3),
+            dPrev: +tIn.toFixed(2),
+            dNext: +tOut.toFixed(2),
+            dSpan: +tSpan2.toFixed(2),
+          });
+          transientFrameSet.add(f);
+          transientFrameSet.add(f + 1);
+        }
+      }
+    }
+
+    if (flickers.length > 0) {
+      diagnostics.push({
+        code: 'V1B_VIDEO_FLICKER',
+        severity: 'critical',
+        layer: 'L3_drawing',
+        count: flickers.length,
+        frames: flickers.map(x => x.frame),
+        examples: flickers.slice(0, 10),
+        message: `Detected ${flickers.length} transient video flicker/flash glitch(es) at frame(s) [${flickers
+          .slice(0, 10)
+          .map(x => x.frame)
+          .join(', ')}]`,
+      });
+    }
+
+    // 2. Irreversible impulsive steps via Hampel local-median baseline (global OR localized tile)
+    //    grouped by spatial-support overlap so staggered UI card reveals in disjoint tiles are NOT misclassified!
+    const isNearDeclared = f => declaredFrames.some(df => Math.abs(f - df) <= declaredFrameMargin);
+    const stepImpulses = [];
+    for (let f = 3; f < totalFrames - 3; f++) {
+      if (transientFrameSet.has(f) || transientFrameSet.has(f - 1) || isNearDeclared(f)) continue;
+      const neighbors = [];
+      for (let k = Math.max(1, f - 5); k <= Math.min(totalFrames - 1, f + 5); k++) {
+        if (k === f || transientFrameSet.has(k)) continue;
+        neighbors.push(m[k]);
+      }
+      const baseline = temporalMedian(neighbors);
+      const ratio = m[f] / Math.max(baseline, 0.25);
+      const dSpan = mad(imgs[f - 1], imgs[f + 1]);
+      const reversibility = dSpan / Math.max(m[f], 1e-6);
+      const globalHit =
+        m[f] >= stepMadMin &&
+        ratio >= stepRatioMin &&
+        m[f] >= m[f - 1] * stepNeighborRatio &&
+        m[f] >= m[f + 1] * stepNeighborRatio &&
+        reversibility >= stepReversibilityMin;
+
+      let localHit = false;
+      let localBestVal = 0;
+      let localBestBase = 0;
+      let localBestRatio = 0;
+      let bestTileIdx = -1;
+      for (let t = 0; t < NUM_TILES; t++) {
+        if (tileM[f][t] > localBestVal) {
+          localBestVal = tileM[f][t];
+          bestTileIdx = t;
+        }
+      }
+      if (!globalHit && bestTileIdx >= 0 && localBestVal >= tileStepMadMin) {
+        const tNeighbors = [];
+        for (let k = Math.max(1, f - 5); k <= Math.min(totalFrames - 1, f + 5); k++) {
+          if (k === f || transientFrameSet.has(k)) continue;
+          tNeighbors.push(tileM[k][bestTileIdx]);
+        }
+        localBestBase = temporalMedian(tNeighbors);
+        localBestRatio = localBestVal / Math.max(localBestBase, 0.35);
+        if (
+          localBestRatio >= tileStepRatioMin &&
+          localBestVal >= tileM[f - 1][bestTileIdx] * stepNeighborRatio &&
+          localBestVal >= tileM[f + 1][bestTileIdx] * stepNeighborRatio
+        ) {
+          const tSpanAll = tileMadAll(imgs[f - 1], imgs[f + 1]);
+          const tRev = tSpanAll[bestTileIdx] / Math.max(localBestVal, 1e-6);
+          if (tRev >= stepReversibilityMin) localHit = true;
+        }
+      }
+
+      if (globalHit || localHit) {
+        const activeTiles = [];
+        const activeThresh = Math.max(2.0, localBestVal * 0.45);
+        for (let t = 0; t < NUM_TILES; t++) {
+          if (tileM[f][t] >= activeThresh) activeTiles.push(t);
+        }
+        if (activeTiles.length === 0 && bestTileIdx >= 0) activeTiles.push(bestTileIdx);
+        stepImpulses.push({
+          frame: f,
+          timeSec: +(f / fps).toFixed(3),
+          scope: globalHit ? 'global' : `tile:${bestTileIdx}`,
+          mad: +(globalHit ? m[f] : localBestVal).toFixed(2),
+          baseline: +(globalHit ? baseline : localBestBase).toFixed(2),
+          ratio: +(globalHit ? ratio : localBestRatio).toFixed(2),
+          activeTiles,
+        });
+      }
+    }
+
+    const stepJitterClusters = [];
+    const clusteredFrames = new Set();
+    const sharesTile = (a, b) => a.activeTiles.some(t => b.activeTiles.includes(t));
+    // Build spatially-coherent clusters where consecutive steps share at least one active tile
+    // (quantized zoom & quantized local object motion recur on overlapping tiles; staggered disjoint UI pops do not!)
+    const visitedImp = new Uint8Array(stepImpulses.length);
+    for (let i = 0; i < stepImpulses.length; i++) {
+      if (visitedImp[i]) continue;
+      const chain = [stepImpulses[i]];
+      visitedImp[i] = 1;
+      for (let j = i + 1; j < stepImpulses.length; j++) {
+        if (visitedImp[j]) continue;
+        const last = chain[chain.length - 1];
+        if (stepImpulses[j].frame - last.frame > stepClusterMaxGap) break;
+        if (sharesTile(last, stepImpulses[j])) {
+          chain.push(stepImpulses[j]);
+          visitedImp[j] = 1;
+        }
+      }
+      if (chain.length >= stepClusterMinCount) {
+        for (const s of chain) clusteredFrames.add(s.frame);
+        stepJitterClusters.push({
+          kind: 'quantized_step_jitter',
+          startFrame: chain[0].frame,
+          endFrame: chain[chain.length - 1].frame,
+          startSec: chain[0].timeSec,
+          endSec: chain[chain.length - 1].timeSec,
+          stepCount: chain.length,
+          frames: chain.map(s => s.frame),
+          maxRatio: Math.max(...chain.map(s => s.ratio)),
+        });
+      }
+    }
+
+    // 2b. Periodic duplicate-frame / dropped-frame cadence stutter (e.g., 20fps 3:2 move-move-freeze)
+    const freezeNotches = [];
+    for (let f = 2; f < totalFrames - 2; f++) {
+      if (transientFrameSet.has(f) || isNearDeclared(f)) continue;
+      const prevM = m[f - 1];
+      const nextM = m[f + 1];
+      const minAdj = Math.min(prevM, nextM);
+      if (minAdj >= 0.8 && m[f] <= Math.min(0.15, minAdj * 0.12)) {
+        freezeNotches.push({ frame: f, timeSec: +(f / fps).toFixed(3), ratio: +(minAdj / Math.max(m[f], 0.02)).toFixed(2) });
+      }
+    }
+    let fIdx = 0;
+    while (fIdx < freezeNotches.length) {
+      let fEnd = fIdx;
+      while (fEnd + 1 < freezeNotches.length && freezeNotches[fEnd + 1].frame - freezeNotches[fEnd].frame <= 12) {
+        fEnd++;
+      }
+      if (fEnd - fIdx + 1 >= stepClusterMinCount) {
+        const slice = freezeNotches.slice(fIdx, fEnd + 1);
+        for (const s of slice) clusteredFrames.add(s.frame);
+        stepJitterClusters.push({
+          kind: 'cadence_freeze_stutter',
+          startFrame: slice[0].frame,
+          endFrame: slice[slice.length - 1].frame,
+          startSec: slice[0].timeSec,
+          endSec: slice[slice.length - 1].timeSec,
+          stepCount: slice.length,
+          frames: slice.map(s => s.frame),
+          maxRatio: Math.max(...slice.map(s => s.ratio)),
+        });
+      }
+      fIdx = fEnd + 1;
+    }
+
+    if (checkStepJitter && stepJitterClusters.length > 0) {
+      diagnostics.push({
+        code: 'V1B_TEMPORAL_STEP_JITTER',
+        severity: 'major',
+        layer: 'L3_drawing',
+        count: stepJitterClusters.length,
+        clusters: stepJitterClusters,
+        frames: stepJitterClusters.flatMap(c => c.frames),
+        message: `Detected ${stepJitterClusters.length} quantized step-jitter / stutter segment(s) (${stepJitterClusters
+          .map(c => `f${c.startFrame}-f${c.endFrame} (${c.stepCount} steps, max ${c.maxRatio}x)`)
+          .join('; ')})`,
+      });
+    }
+
+    const undeclaredStepFrames = stepImpulses.filter(s => !clusteredFrames.has(s.frame));
+
+    // 3. Cross-modal dynamic AV event visual response check:
+    //    - Static background (v ~ 0): requires non-zero velocity (peakMad >= avResponseMinMad).
+    //    - Moving/orbiting camera (v > 0): requires localized temporal acceleration
+    //      a(f,t) = |M(f,t) - M(f-1,t)| exceeding pre-event acceleration baseline (jumpRatio >= 3.0),
+    //      making the gate immune to uniform background camera pans masking a frozen target!
+    const avEventResponses = [];
+    if (checkAvEventResponse && Array.isArray(dynamicAvEvents) && dynamicAvEvents.length > 0) {
+      for (const ev of dynamicAvEvents) {
+        if (!Number.isInteger(ev?.frame) || ev.frame < 0 || ev.frame >= totalFrames) continue;
+        const p0 = Math.max(1, ev.frame - 10);
+        const p1 = Math.max(p0, ev.frame - 3);
+        const preGlobalVals = [];
+        for (let f = p0; f <= p1; f++) preGlobalVals.push(m[f]);
+        const preGlobalMed = preGlobalVals.length ? temporalMedian(preGlobalVals) : 0;
+
+        const preTileMed = new Float64Array(NUM_TILES);
+        const preJumps = [];
+        for (let t = 0; t < NUM_TILES; t++) {
+          const tv = [];
+          for (let f = p0; f <= p1; f++) tv.push(tileM[f][t]);
+          preTileMed[t] = tv.length ? temporalMedian(tv) : 0;
+          for (let f = Math.max(2, p0 + 1); f <= p1; f++) {
+            preJumps.push(Math.abs(tileM[f][t] - tileM[f - 1][t]));
+          }
+        }
+        const preMedTileJump = preJumps.length ? temporalMedian(preJumps) : 0;
+
+        const w0 = Math.max(1, ev.frame - 2);
+        const w1 = Math.min(totalFrames - 1, ev.frame + 6);
+        let peakMad = 0;
+        let peakTileMad = 0;
+        let maxTileJump = 0;
+        let maxRelInnov = 0;
+        let peakFrame = ev.frame;
+        for (let f = w0; f <= w1; f++) {
+          if (m[f] > peakMad) {
+            peakMad = m[f];
+            peakFrame = f;
+          }
+          for (let t = 0; t < NUM_TILES; t++) {
+            if (tileM[f][t] > peakTileMad) peakTileMad = tileM[f][t];
+            if (f >= 2) {
+              const j = Math.abs(tileM[f][t] - tileM[f - 1][t]);
+              if (j > maxTileJump) maxTileJump = j;
+            }
+            const rel = Math.abs(tileM[f][t] - preTileMed[t]) / Math.max(preTileMed[t], 0.15);
+            if (rel > maxRelInnov) maxRelInnov = rel;
+          }
+        }
+
+        const jumpRatio = maxTileJump / Math.max(preMedTileJump, 0.02);
+        const movingCamera = preGlobalMed >= avResponseMinMad;
+        const responsive = movingCamera
+          ? maxTileJump >= 0.10 && jumpRatio >= 4.0 && maxRelInnov >= 0.5
+          : peakMad >= avResponseMinMad || peakTileMad >= avResponseMinMad * 2.0;
+
+        avEventResponses.push({
+          eventId: ev.eventId,
+          frame: ev.frame,
+          timeSec: +(ev.frame / fps).toFixed(3),
+          cueIds: ev.cueIds ?? [],
+          movingCamera,
+          preGlobalMed: +preGlobalMed.toFixed(4),
+          peakMad: +peakMad.toFixed(4),
+          maxTileJump: +maxTileJump.toFixed(4),
+          jumpRatio: +jumpRatio.toFixed(2),
+          maxRelInnov: +maxRelInnov.toFixed(3),
+          peakFrame,
+          responsive,
+        });
+        if (!responsive) {
+          diagnostics.push({
+            code: 'V1B_AV_EVENT_FROZEN_VISUAL',
+            severity: 'major',
+            layer: 'L3_drawing',
+            eventId: ev.eventId,
+            frame: ev.frame,
+            peakMad: +peakMad.toFixed(4),
+            maxTileJump: +maxTileJump.toFixed(4),
+            jumpRatio: +jumpRatio.toFixed(2),
+            message: movingCamera
+              ? `Dynamic audio-bound event "${ev.eventId}" at f=${ev.frame} shows no localized visual acceleration above background camera motion (maxTileJump=${maxTileJump.toFixed(4)}, jumpRatio=${jumpRatio.toFixed(2)}x)`
+              : `Dynamic audio-bound event "${ev.eventId}" at f=${ev.frame} has frozen visual frames (peakMad=${peakMad.toFixed(4)} < ${avResponseMinMad})`,
+          });
+        }
+      }
+    }
+
+    const motionNonZero = m.slice(1);
+    const ok = diagnostics.length === 0;
+    return {
+      ok,
+      verdict: ok ? 'pass' : 'fail',
+      totalFrames,
+      flickerCount: flickers.length,
+      flickers,
+      stepJitterCount: stepJitterClusters.length,
+      stepJitterClusters,
+      undeclaredStepFrames,
+      avEventResponses,
+      signalSummary: {
+        medianMad: +temporalMedian(motionNonZero).toFixed(3),
+        maxMad: +(motionNonZero.length ? Math.max(...motionNonZero) : 0).toFixed(2),
+      },
+      diagnostics,
+    };
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+}
+
+// Backward-compatible export preserved for callers expecting verifyV1RenderedVideo
+export async function verifyV1RenderedVideo(mediaPath, options = {}) {
+  return verifyV1Temporal(mediaPath, options);
+}
+
 export async function verifyV1RenderedAudio(projectDir, mediaPath, options = {}) {
   const direction = options.direction ?? readJSON(join(projectDir, 'direction.json'));
   const audioActive = hasStoryboardAudio(direction?.storyboard);
@@ -2757,9 +4157,26 @@ export async function verifyV1RenderedAudio(projectDir, mediaPath, options = {})
     }
   }
 
+  let videoCheck = null;
+  if (!isWavOnly && hasVideo && options.checkVideoFlicker !== false) {
+    const fps = direction?.brief?.delivery?.fps ?? 30;
+    const temporalCtx = extractTemporalContext(direction);
+    videoCheck = await verifyV1Temporal(absMedia, {
+      fps,
+      declaredFrames: temporalCtx.declaredFrames,
+      declaredEventFrames: temporalCtx.declaredEventFrames,
+      dynamicAvEvents: temporalCtx.dynamicAvEvents,
+      checkStepJitter: options.checkStepJitter !== false,
+      checkAvEventResponse: options.checkAvEventResponse !== false,
+    });
+    if (!videoCheck.ok) {
+      diagnostics.push(...videoCheck.diagnostics);
+    }
+  }
+
   if (!audioActive) {
     const ok = diagnostics.length === 0;
-    return { ok, verdict: ok ? 'pass' : 'fail', audioActive: false, mode: isWavOnly ? 'wav' : 'mp4', mediaCheck, diagnostics, warnings };
+    return { ok, verdict: ok ? 'pass' : 'fail', audioActive: false, mode: isWavOnly ? 'wav' : 'mp4', mediaCheck, videoCheck, diagnostics, warnings };
   }
 
   if (!hasAudio) {
@@ -2947,6 +4364,7 @@ export async function verifyV1RenderedAudio(projectDir, mediaPath, options = {})
       audioActive: true,
       mode: isWavOnly ? 'wav' : 'mp4',
       mediaCheck,
+      videoCheck,
       channels: { left, right },
       health: {
         rmsDbfsL,

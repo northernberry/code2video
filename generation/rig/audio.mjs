@@ -150,14 +150,18 @@ export function findRealizersForL1Event(rigPlan, l1EventId) {
 
   for (const d of rigPlan?.drivers ?? []) {
     if (!Array.isArray(d.realizes) || !d.realizes.includes(l1EventId)) continue;
-    const refs = [refTimeEventName(d.startEvent), refTimeEventName(d.stopEvent), ...(Array.isArray(d.when) ? d.when.map(refTimeEventName) : [])].filter(Boolean);
+    // Only onset references (startEvent, when[0]) or an explicit stopEvent indicate
+    // that this L1 event is dynamically realized; when[1] is merely the upper window
+    // bound where a *subsequent* event terminates an earlier state (e.g., [0, ev_grasp]).
+    const onset = Array.isArray(d.when) ? refTimeEventName(d.when[0]) : null;
+    const refs = [refTimeEventName(d.startEvent), refTimeEventName(d.stopEvent), onset].filter(Boolean);
     if (refs.some(id => dynamicEvents.has(id))) dynamicDrivers.push(d.id);
   }
 
   for (const r of rigPlan?.relations ?? []) {
     if (!Array.isArray(r.realizes) || !r.realizes.includes(l1EventId)) continue;
-    const refs = Array.isArray(r.when) ? r.when.map(refTimeEventName).filter(Boolean) : [];
-    if (refs.some(id => dynamicEvents.has(id))) dynamicRelations.push(r.id);
+    const onset = Array.isArray(r.when) ? refTimeEventName(r.when[0]) : null;
+    if (onset && dynamicEvents.has(onset)) dynamicRelations.push(r.id);
   }
 
   return {

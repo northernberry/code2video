@@ -1,5 +1,6 @@
 import {readFileSync,accessSync,mkdtempSync,rmSync} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {tmpdir} from 'node:os';
 import {createRequire} from 'node:module';
 import {bundle} from '@remotion/bundler';
@@ -52,8 +53,10 @@ export async function doJob(job){
   const project=descriptor(readJSON(job.project)),dir=dirname(job.project),inputProps=project.inputProps??{},browserExecutable=process.env.C2V_CHROME;
   const tmp=mkdtempSync(join(tmpdir(),'c2v-stage-'));let browser;
   try{
+    const repoNodeModules=fileURLToPath(new URL('../node_modules',import.meta.url));
     const serveUrl=await bundle({entryPoint:resolve(dir,project.entry),rootDir:dir,publicDir:project.publicDir?resolve(dir,project.publicDir):null,
-      outDir:tmp,enableCaching:false,gitSource:null});browser=await openBrowser('chrome',{browserExecutable});
+      outDir:tmp,enableCaching:false,gitSource:null,
+      webpackOverride:c=>({...c,resolve:{...c.resolve,modules:[...(c.resolve?.modules??['node_modules']),repoNodeModules]}})});browser=await openBrowser('chrome',{browserExecutable});
     const opts={serveUrl,inputProps,puppeteerInstance:browser,overwrite:false,logLevel:'error'};
     const composition=await selectComposition({...opts,id:project.composition});
     if(job.kind==='final'){

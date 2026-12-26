@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1437,7 +1437,6 @@ test('L2->L3 Interface Closure: derived 1st-order kinematics (vx, vy, speed) & s
 });
 
 // Helper to load real read-only historical artifacts for offline zero-false-kill & mutation testing
-const hasArtifact = (rel) => existsSync(new URL(`../../artifacts/${rel}`, import.meta.url));
 const loadArtifactJson = (rel) => JSON.parse(readFileSync(new URL(`../../artifacts/${rel}`, import.meta.url), 'utf8'));
 
 test('L1 Form Revision: rules recovery, beat-scoped known & choices unused checks, global known review, optional events mechanical gate', () => {
@@ -1641,8 +1640,7 @@ test('compile.mjs traceability metadata: accepts optional realizes & unmanaged w
 });
 
 test('P0-5 Positive Suite (0 false kills): real W0049 v6, real W0303 v2 (F1 hidden attach), Draft §5 3-person handholding (off-L1 helpers), boundary release, straight-slope {to}', () => {
-  // --- Positive 1 & 2: Real W0049 v6 original artifact (runs when local artifacts/ is present) ---
-  if (hasArtifact('g0-recheck-sample-20261221-1Dwf5Mg5/W0049/brief.json') && hasArtifact('rig-l1-l2-w0049-v6-20261223/rig-plan.json')) {
+  // --- Positive 1 & 2: Real W0049 v6 original artifact (raw + annotated with realistic L1 events incl. 6 events in B07) ---
   const w0049Brief = loadArtifactJson('g0-recheck-sample-20261221-1Dwf5Mg5/W0049/brief.json');
   const w0049SbRaw = loadArtifactJson('rig-l1-l2-w0049-v6-20261223/storyboard.json');
   const w0049RigRaw = loadArtifactJson('rig-l1-l2-w0049-v6-20261223/rig-plan.json');
@@ -1740,15 +1738,11 @@ test('P0-5 Positive Suite (0 false kills): real W0049 v6, real W0303 v2 (F1 hidd
   assert.equal(w0049Audit.eventCoverage.managed.find(m => m.id === 'ev_compress_release').releaseDetected, true);
   // Every mapped afterCheck is 'ok'; only ev_hit_gray after unmanaged ev_ramp_slide is 'unverified'
   assert.ok(w0049Audit.afterChecks.every(a => a.status === 'ok' || (a.event === 'ev_hit_gray' && a.after === 'ev_ramp_slide' && a.status === 'unverified')));
-  }
 
-  // --- Positive 3 & 4: Real W0303 v2 original artifact (runs when local artifacts/ is present) ---
-  if (hasArtifact('rig-l1-l2-l3-w0303-v2-20261223/brief.json')) {
+  // --- Positive 3 & 4: Real W0303 v2 original artifact (proves F1 hidden after f=458 with attach_F1_at_mouth [407,720) has 0 false kills!) ---
   const w0303Brief = loadArtifactJson('rig-l1-l2-l3-w0303-v2-20261223/brief.json');
   const w0303SbRaw = loadArtifactJson('rig-l1-l2-l3-w0303-v2-20261223/storyboard.json');
   const w0303RigRaw = loadArtifactJson('rig-l1-l2-l3-w0303-v2-20261223/rig-plan.json');
-  const beatOf = (sb, id) => sb.beats.find(b => b.id === id);
-  const tagById = (arr, id, evId) => { const x = arr.find(i => i.id === id); x.realizes = [...(x.realizes ?? []), evId]; };
 
   checkStoryboard(w0303Brief, w0303SbRaw);
   const w0303CompiledRaw = compileRig(w0303RigRaw);
@@ -1811,7 +1805,6 @@ test('P0-5 Positive Suite (0 false kills): real W0049 v6, real W0303 v2 (F1 hidd
   assert.equal(lowerAfter.prereqStart, 235);
   assert.equal(lowerAfter.eventStart, 260);
   assert.ok(w0303Audit.afterChecks.every(a => a.status === 'ok'));
-  }
 
   // --- Positive 5: Draft §5 Case 6 — Three people holding hands via off-L1 auxiliary entities hold_L / hold_R ---
   const handBrief = {
@@ -2100,8 +2093,7 @@ test('P0-5 Adversarial Mutation Suite: detects wrong partner (table), shifted wi
   assert.deepEqual(glueHit.relationTypes, ['attach']);
   assert.notDeepEqual(glueHit.relationTypes, goodHit.relationTypes);
 
-  // N5: Hand-written ramp slide uncoupled from ramp (on real W0049 v6 when local artifacts/ is present)
-  if (hasArtifact('g0-recheck-sample-20261221-1Dwf5Mg5/W0049/brief.json') && hasArtifact('rig-l1-l2-w0049-v6-20261223/rig-plan.json')) {
+  // N5: Hand-written ramp slide uncoupled from ramp (on real W0049 v6!)
   const w0049Brief = loadArtifactJson('g0-recheck-sample-20261221-1Dwf5Mg5/W0049/brief.json');
   const w0049SbRamp = structuredClone(loadArtifactJson('rig-l1-l2-w0049-v6-20261223/storyboard.json'));
   const w0049RigRamp = structuredClone(loadArtifactJson('rig-l1-l2-w0049-v6-20261223/rig-plan.json'));
@@ -2115,10 +2107,8 @@ test('P0-5 Adversarial Mutation Suite: detects wrong partner (table), shifted wi
   const rampEv = rampAudit.eventCoverage.managed.find(m => m.id === 'ev_ramp_slide');
   assert.equal(rampEv.connected, false);
   assert.equal(rampEv.partConnected, false);
-  }
 
-  // N6: GPT §6.5 third control — real Step 2 plan paw anchor u: 0.96 -> 0.85 (runs when local artifacts/ is present)
-  if (hasArtifact('rig-step2-w0049-helium-high-64k-20261223/rig-plan.json')) {
+  // N6: GPT §6.5 third control — real Step 2 plan paw anchor u: 0.96 -> 0.85 (44.5 px gap at peak f=112!)
   const step2BaseRig = loadArtifactJson('rig-step2-w0049-helium-high-64k-20261223/rig-plan.json');
   const step2Sb = {
     briefHash: reqSimple.briefHash,
@@ -2158,10 +2148,8 @@ test('P0-5 Adversarial Mutation Suite: detects wrong partner (table), shifted wi
   assert.equal(step2AuditBad.eventCoverage.managed[0].proximity.ok, false, 'Proximity catches u=0.96->0.85!');
   assert.ok(step2AuditBad.eventCoverage.managed[0].proximity.minDistancePx > 8);
   assert.ok(step2AuditBad.eventCoverage.managed[0].proximity.namedPartPairs[0].maxDistancePx >= 44.4);
-  }
 
-  // N7: Carrying shortcut on real W0303 v2 (runs when local artifacts/ is present)
-  if (hasArtifact('rig-l1-l2-l3-w0303-v2-20261223/brief.json')) {
+  // N7: Carrying shortcut on real W0303 v2 (delete e_contact1 + hardcode F1 notch at absolute frame 248, participants [T, stick, F1])
   const w0303Brief = loadArtifactJson('rig-l1-l2-l3-w0303-v2-20261223/brief.json');
   const w0303SbCarry = structuredClone(loadArtifactJson('rig-l1-l2-l3-w0303-v2-20261223/storyboard.json'));
   const w0303RigCarry = structuredClone(loadArtifactJson('rig-l1-l2-l3-w0303-v2-20261223/rig-plan.json'));
@@ -2187,7 +2175,6 @@ test('P0-5 Adversarial Mutation Suite: detects wrong partner (table), shifted wi
   assert.equal(carryEv.hasContactTrigger, false);
   assert.equal(carryEv.carryingShortcutSuspect, true);
   assert.equal(carryEv.absoluteFrameRealizerStateChanges.length, 1);
-  }
 
   // N8: On-stage visible entity depending on off-stage parent (caught by offstageDependencies!)
   const offDepRig = mkSimpleRig({ holdParent: 'clamp', holdWhen: [78, 220] }); // clamp exits at 150 (absent from B3 [150,960)), while visible chestnut.paw stays attached until 220!
@@ -2292,8 +2279,7 @@ test('package.mjs: unified direction.json hashes, receipt-only compiledEvents, e
   assert.ok(openFiles.files['direction.json']);
   assert.throws(() => packageRigScene(openBrief, openSb, rigPlan, sceneCode), /No approved rules/);
 
-  // 3. Real W0303 v2 packages cleanly with publicDir:'public' (runs when local artifacts/ is present)
-  if (hasArtifact('rig-l1-l2-l3-w0303-v2-20261223/brief.json')) {
+  // 3. Real W0303 v2 packages cleanly with publicDir:'public' and stays well under 256 KB per file
   const w0303Brief = loadArtifactJson('rig-l1-l2-l3-w0303-v2-20261223/brief.json');
   const w0303Sb = loadArtifactJson('rig-l1-l2-l3-w0303-v2-20261223/storyboard.json');
   const w0303Rig = loadArtifactJson('rig-l1-l2-l3-w0303-v2-20261223/rig-plan.json');
@@ -2301,7 +2287,6 @@ test('package.mjs: unified direction.json hashes, receipt-only compiledEvents, e
   assert.equal(w0303Pkg.project.publicDir, 'public');
   for (const [fname, content] of Object.entries(w0303Pkg.files)) {
     assert.ok(Buffer.byteLength(content) <= 256 * 1024, `${fname} exceeds 256KB`);
-  }
   }
 });
 
@@ -2350,8 +2335,7 @@ test('P1 Refinements: visible off-L1 ground2 forbidden, lifting-driver & boundar
   assert.ok(g2Ev.issues.includes('participants_disconnected'));
   assert.equal(g2Audit.eventCoverage.inconsistentCount, 1);
 
-  // 2. Lifting-driver + boundary-ending release CANNOT hide carrying shortcut (runs when local artifacts/ is present)
-  if (hasArtifact('rig-l1-l2-l3-w0303-v2-20261223/brief.json')) {
+  // 2. Lifting-driver + boundary-ending release CANNOT hide carrying shortcut (hasCausalTrigger stays false & carryingShortcutSuspect stays true!)
   const w0303Brief = loadArtifactJson('rig-l1-l2-l3-w0303-v2-20261223/brief.json');
   const w0303Sb = structuredClone(loadArtifactJson('rig-l1-l2-l3-w0303-v2-20261223/storyboard.json'));
   const w0303Rig = structuredClone(loadArtifactJson('rig-l1-l2-l3-w0303-v2-20261223/rig-plan.json'));
@@ -2384,7 +2368,6 @@ test('P1 Refinements: visible off-L1 ground2 forbidden, lifting-driver & boundar
   assert.equal(liftEv.carryingShortcutSuspect, true, 'Boundary release MUST NOT mask carryingShortcutSuspect');
   assert.equal(liftEv.consistent, false);
   assert.ok(liftEv.issues.includes('carrying_shortcut_suspect'));
-  }
 
   // 3. Unresolvable realizer time window (compiledRig=null + event-based when) -> inBeatWindow: null (NEVER true!) & recorded in issues
   const unresRig = {

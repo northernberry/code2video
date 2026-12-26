@@ -94,6 +94,12 @@
 ### 5. `stateChanges`（离散表情、形态与显隐切换）
 每项：`{ "target": "<entity>", "at": timeExpr, "state"?: "string", "visible"?: boolean, "realizes"?: ["..."] }`
 
+### 6. 统一 3D 空间与可选声明式相机（仅在三维场景如 `engine: "three"` 时使用；2D 场景保持缺省 `0` 即完全等价）
+不新造 3D 专属原语，既有 5 个原语与实体状态直接自然升维至 $\mathbb{R}^3 \times SO(3)$（与 `x, y` 同量纲，`+z` 朝向镜头、`-z` 远离镜头，`scale = 0.01` 对应 Three.js 世界单位）：
+- **实体 3D 状态**：可选 `"rest": { "w", "h", "d" }`、`"z"`（背面坐标，盒区间 `[z, z + d]`）、`"rotX"` / `"rotY"`（单位度，Euler `'XYZ'` 与 Three.js 精确一致）；内置新增前后两个面锚点 `front`（`w=1`）与 `back`（`w=0`），自定义锚点支持 `{ u, v, w? }` 或 `{ dx, dy, dz? }`；驱动与 `couple` 直接支持 `z, d, rotX, rotY` 及 `{ "to": ... }` 的 `z` 轴目标驱动。
+- **既有原语的 3D 泛化**：`align.axes` 支持 `z | xz | yz | xyz` 且 `offset` 支持 `[dx, dy, dz]`（可直接用 `align` 锁死前后共面或最小净空）；`attach` 支持 `[dx, dy, dz]` 与全 3D 刚体旋转继承；`span.axis` 支持 `z`；`on_contact.axis` 支持 `z | xz | yz | xyz`（3D AABB 跨轴重合判据，避免不同深度误判相撞）；`reach` 支持可选 `"plane": "xy" | "xz" | "yz" | "vertical3d"`（`vertical3d` 为真三维转台+双臂解析 IK，输入任意 3D 起止锚点自动解出水平偏航与垂直肘关节，零发散）。
+- **可选声明式 `camera`**：`"camera": { "fov"?: 38, "position": [x, y, z], "target": [x, y, z], "keepInFrame"?: ["entityId", ...], "drivers"?: [{ "id", "target": "position.x|position.y|position.z|target.x|target.y|target.z|fov", "keys": [[t, valOrTo, segEase?], ...], "easing"?: "..." }] }`（坐标系与实体完全一致，例如舞台中心为 `[960, 540, 0]`、前方机位 `[960, 320, 1600]`；`keepInFrame` 中的在场实体将由 V1 自动检查 3D 视锥在画率）。
+
 ### 极简自检清单
 1. 同一帧活跃关系与锚点目标驱动绝不形成依赖环（`A -> B -> A`）；所有多段 `keyframes` 驱动都写了互不重叠的 `when: [start, end]`，到达帧取 `end - 1`。
 2. 同一实体同一自由度在同一时段不可同时被 `keyframes` driver 与 `attach/align(exact)/span` 写入。

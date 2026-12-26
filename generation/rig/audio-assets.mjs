@@ -5,8 +5,9 @@
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { digest, safeAssetPath } from '../../src/contracts.mjs';
 import { execFf } from '../../src/ffbin.mjs';
 
@@ -508,6 +509,109 @@ export function synthesizeMacOsSayWav(text, { language, voice, rateFactor = 1.0 
 }
 
 // ============================================================================
+// Cross-Platform Offline Neural TTS: sherpa-onnx + Kokoro v1.1-zh (CPU ONNX)
+// Works identically on macOS (arm64/x86_64) and Linux (x86_64/arm64 ECS).
+// ============================================================================
+const KOKORO_HELPER_PATH = fileURLToPath(new URL('./tts-kokoro.py', import.meta.url));
+
+function isKokoroModelDirValid(dir) {
+  if (!dir || !existsSync(dir)) return false;
+  const hasModel = existsSync(join(dir, 'model.onnx')) || existsSync(join(dir, 'model.int8.onnx'));
+  return hasModel && existsSync(join(dir, 'voices.bin')) && existsSync(join(dir, 'tokens.txt'));
+}
+
+export function resolveKokoroConfig(options = {}) {
+  const cacheBase = process.env.C2V_TTS_CACHE_DIR || join(homedir(), '.cache', 'code2video');
+  const pythonCandidates = options.kokoroPython
+    ? [options.kokoroPython]
+    : [
+        process.env.C2V_TTS_PYTHON,
+        join(cacheBase, 'tts-venv', 'bin', 'python'),
+        join(cacheBase, 'tts-venv', 'bin', 'python3'),
+      ].filter(Boolean);
+
+  const modelCandidates = options.kokoroModelDir
+    ? [options.kokoroModelDir]
+    : [
+        process.env.C2V_TTS_KOKORO_DIR,
+        join(cacheBase, 'tts', 'kokoro-multi-lang-v1_1'),
+        join(cacheBase, 'tts', 'kokoro-int8-multi-lang-v1_1'),
+      ].filter(Boolean);
+
+  const pythonBin = pythonCandidates.find(p => existsSync(p)) ?? null;
+  const modelDir = modelCandidates.find(d => isKokoroModelDirValid(d)) ?? null;
+  const helperExists = existsSync(KOKORO_HELPER_PATH);
+  const available = Boolean(pythonBin && modelDir && helperExists);
+
+  return {
+    available,
+    pythonBin,
+    modelDir,
+    helperPath: KOKORO_HELPER_PATH,
+  };
+}
+
+export function synthesizeKokoroOnnxWav(text, { language, voice, rateFactor = 1.0, kokoroPython, kokoroModelDir } = {}) {
+  const cfg = resolveKokoroConfig({ kokoroPython, kokoroModelDir });
+  if (!cfg.available) {
+    throw audioAssetError(
+      'C2V_AUDIO_TTS_UNAVAILABLE',
+      'Offline Kokoro ONNX TTS is not installed (run scripts/setup-kokoro-tts.sh or set C2V_TTS_PYTHON & C2V_TTS_KOKORO_DIR)',
+      { pythonBin: cfg.pythonBin, modelDir: cfg.modelDir }
+    );
+  }
+  const lang = language || detectTextLanguage(text);
+  const speed = Math.max(0.7, Math.min(1.5, Number(rateFactor) || 1.0));
+  const tmp = mkdtempSync(join(tmpdir(), 'c2v-kokoro-'));
+  try {
+    const rawWavPath = join(tmp, 'kokoro_raw.wav');
+    const wavPath = join(tmp, 'kokoro_48k_stereo.wav');
+    const args = [
+      cfg.helperPath,
+      '--model-dir', cfg.modelDir,
+      '--text', text,
+      '--out', rawWavPath,
+      '--language', lang,
+      '--speed', String(speed),
+    ];
+    if (voice !== undefined && voice !== null && String(voice).trim() !== '') {
+      args.push('--voice', String(voice));
+    }
+    const stdout = execFileSync(cfg.pythonBin, args, {
+      encoding: 'utf8',
+      timeout: 60000,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    let meta = {};
+    try {
+      const lastLine = stdout.trim().split('\n').filter(Boolean).at(-1) || '{}';
+      meta = JSON.parse(lastLine);
+    } catch {
+      meta = {};
+    }
+    transcodeToCanonicalWav(rawWavPath, wavPath);
+    return {
+      wav: readFileSync(wavPath),
+      provenance: {
+        provider: 'kokoro_onnx',
+        version: AUDIO_ASSET_VERSION,
+        sherpaVersion: meta.sherpaVersion ?? null,
+        modelFile: meta.modelFile ?? null,
+        modelDir: meta.modelDir ?? null,
+        voice: meta.voice ?? voice ?? null,
+        sid: meta.sid ?? null,
+        lexiconMode: meta.lexiconMode ?? null,
+        ruleFstsUsed: Array.isArray(meta.ruleFstsUsed) ? meta.ruleFstsUsed : [],
+        language: lang,
+        rateFactor: speed,
+      },
+    };
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// ============================================================================
 // Canonical WAV Measurement (ffprobe exact ticks + PCM RMS & onset/offset)
 // ============================================================================
 export function measureCanonicalWav(wavPathOrBuf, fps) {
@@ -624,11 +728,13 @@ export function resolvePresetForBgm(bgm) {
 // Phase 1 Entry Point: resolveAudioManifest
 // ============================================================================
 export function resolveAudioManifest(brief, storyboard, options = {}) {
-  const {
-    assetsRootDir = null,
-    providers = {},
-    ttsMode = null, // null = auto (macos_say on darwin), 'macos_say', 'mock_speech_tone'
-  } = options;
+    const {
+      assetsRootDir = null,
+      providers = {},
+      ttsMode = null, // null = auto (kokoro_onnx if installed -> macos_say on darwin -> mock_speech_tone), or explicit 'kokoro_onnx' | 'macos_say' | 'mock_speech_tone'
+      kokoroPython = null,
+      kokoroModelDir = null,
+    } = options;
 
   const { fps, frame_count: frames } = brief.delivery;
   if (!Number.isInteger(frames) || frames <= 0 || !Number.isInteger(fps) || fps <= 0) {
@@ -707,7 +813,25 @@ export function resolveAudioManifest(brief, storyboard, options = {}) {
         rmSync(tmp, { recursive: true, force: true });
       }
     }
-    const mode = ttsMode ?? (process.platform === 'darwin' && existsSync('/usr/bin/say') ? 'macos_say' : 'mock_speech_tone');
+    const kokoroCfg = resolveKokoroConfig({ kokoroPython, kokoroModelDir });
+    const mode =
+      ttsMode ??
+      (kokoroCfg.available
+        ? 'kokoro_onnx'
+        : process.platform === 'darwin' && existsSync('/usr/bin/say')
+          ? 'macos_say'
+          : 'mock_speech_tone');
+    if (mode === 'kokoro_onnx') {
+      const res = synthesizeKokoroOnnxWav(narration.text, {
+        language: narration.language,
+        voice: narration.voice,
+        rateFactor,
+        kokoroPython,
+        kokoroModelDir,
+      });
+      res.provenance.textHash = digest(narration.text);
+      return res;
+    }
     if (mode === 'macos_say') {
       const res = synthesizeMacOsSayWav(narration.text, {
         language: narration.language,

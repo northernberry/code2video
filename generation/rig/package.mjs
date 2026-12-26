@@ -8,6 +8,7 @@ import { digest } from '../../src/contracts.mjs';
 import { publicAuthorBrief, checkAuthorResponse } from '../../src/author.mjs';
 import { checkStoryboard, auditRigAgainstStoryboard } from './storyboard.mjs';
 import { compileRig } from './compile.mjs';
+import { DEFAULT_ENGINE, getEngineAdapter, resolveEngine } from './engines/index.mjs';
 import {
   AUDIO_EVENT_PREFIX,
   compileAudioPlan,
@@ -42,8 +43,13 @@ export function rigProjectFiles(brief, storyboard, rigPlan, sceneCode, options =
   }
 
   const { width, height, fps, frame_count: frames } = brief.delivery;
+  const engine = resolveEngine(opts.engine ?? storyboard.engine ?? DEFAULT_ENGINE);
+  const engineAdapter = getEngineAdapter(engine);
   const compileSrc = readFileSync(new URL('./compile.mjs', import.meta.url), 'utf8');
   const wrappersSrc = readFileSync(new URL('./wrappers.mjs', import.meta.url), 'utf8');
+  const engineRuntimeSrc = engineAdapter.runtimeFile
+    ? readFileSync(engineAdapter.runtimeFile.sourcePath, 'utf8')
+    : null;
   const publicBrief = publicAuthorBrief(brief);
 
   const briefJson = JSON.stringify(publicBrief);
@@ -56,6 +62,9 @@ export function rigProjectFiles(brief, storyboard, rigPlan, sceneCode, options =
     rigPlan: digest(rigPlanJson),
     compiler: digest(compileSrc),
     wrappers: digest(wrappersSrc),
+    ...(engineAdapter.runtimeFile && engineRuntimeSrc !== null
+      ? { [engineAdapter.runtimeFile.hashKey]: digest(engineRuntimeSrc) }
+      : {}),
   };
 
   let audioSection = null;
@@ -140,6 +149,7 @@ export function rigProjectFiles(brief, storyboard, rigPlan, sceneCode, options =
 
   const direction = {
     version: 'rig-direction-v1',
+    ...(engine !== DEFAULT_ENGINE ? { engine } : {}),
     brief: publicBrief,
     storyboard,
     rigPlan,
@@ -238,6 +248,9 @@ export function rigProjectFiles(brief, storyboard, rigPlan, sceneCode, options =
     'direction.json': JSON.stringify(direction),
     'rig-compile.js': compileSrc,
     'rig-wrappers.js': wrappersSrc,
+    ...(engineAdapter.runtimeFile && engineRuntimeSrc !== null
+      ? { [engineAdapter.runtimeFile.fileName]: engineRuntimeSrc }
+      : {}),
     ...(audioCompilerSrc ? { 'rig-audio.js': audioCompilerSrc } : {}),
   };
 

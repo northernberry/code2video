@@ -13,6 +13,7 @@ import { isReferenceId } from '../plan.mjs';
 import { mentions } from '../../scripts/relation-probe/binding/protocol.mjs';
 import { summarizeRigForWriter } from './audit.mjs';
 import { compileRig } from './compile.mjs';
+import { DEFAULT_ENGINE, SUPPORTED_ENGINES, getEngineAdapter, resolveEngine } from './engines/index.mjs';
 
 const text = { type: 'string', pattern: '\\S' };
 const id = { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_-]{0,63}$' };
@@ -141,6 +142,7 @@ const beatStagingForm = object({
 function makeStoryboardForm(strict = false) {
   return object({
     briefHash: text,
+    engine: { type: 'string', enum: [...SUPPORTED_ENGINES] },
     analysis: object({
       known: list(object({
         id,
@@ -691,12 +693,36 @@ function entityAabbAtFrame(snap, key) {
   const e = snap.entities?.[key];
   if (e) {
     if (e.visible === false) return null;
-    const c = [e.anchors.topLeft, e.anchors.topRight, e.anchors.bottomLeft, e.anchors.bottomRight];
+    const center = e.anchors.center;
+    const vx = {
+      x: (e.anchors.right.x - e.anchors.left.x) * 0.5,
+      y: (e.anchors.right.y - e.anchors.left.y) * 0.5,
+      z: ((e.anchors.right.z ?? 0) - (e.anchors.left.z ?? 0)) * 0.5,
+    };
+    const vy = {
+      x: (e.anchors.bottom.x - e.anchors.top.x) * 0.5,
+      y: (e.anchors.bottom.y - e.anchors.top.y) * 0.5,
+      z: ((e.anchors.bottom.z ?? 0) - (e.anchors.top.z ?? 0)) * 0.5,
+    };
+    const vz =
+      e.anchors.front && e.anchors.back
+        ? {
+            x: (e.anchors.front.x - e.anchors.back.x) * 0.5,
+            y: (e.anchors.front.y - e.anchors.back.y) * 0.5,
+            z: ((e.anchors.front.z ?? 0) - (e.anchors.back.z ?? 0)) * 0.5,
+          }
+        : { x: 0, y: 0, z: 0 };
+    const hx = Math.abs(vx.x) + Math.abs(vy.x) + Math.abs(vz.x);
+    const hy = Math.abs(vx.y) + Math.abs(vy.y) + Math.abs(vz.y);
+    const hz = Math.abs(vx.z) + Math.abs(vy.z) + Math.abs(vz.z);
+    const cz = center.z ?? 0;
     return {
-      x0: Math.min(c[0].x, c[1].x, c[2].x, c[3].x),
-      x1: Math.max(c[0].x, c[1].x, c[2].x, c[3].x),
-      y0: Math.min(c[0].y, c[1].y, c[2].y, c[3].y),
-      y1: Math.max(c[0].y, c[1].y, c[2].y, c[3].y),
+      x0: center.x - hx,
+      x1: center.x + hx,
+      y0: center.y - hy,
+      y1: center.y + hy,
+      z0: cz - hz,
+      z1: cz + hz,
     };
   }
   const l = snap.limbs?.[key];
@@ -707,6 +733,8 @@ function entityAabbAtFrame(snap, key) {
       x1: Math.max(pts[0].x, pts[1].x, pts[2].x),
       y0: Math.min(pts[0].y, pts[1].y, pts[2].y),
       y1: Math.max(pts[0].y, pts[1].y, pts[2].y),
+      z0: Math.min(pts[0].z ?? 0, pts[1].z ?? 0, pts[2].z ?? 0),
+      z1: Math.max(pts[0].z ?? 0, pts[1].z ?? 0, pts[2].z ?? 0),
     };
   }
   return null;
@@ -721,7 +749,8 @@ function isNodeVisibleAtFrame(snap, key) {
 function aabbDistance(a, b) {
   const dx = Math.max(0, a.x0 - b.x1, b.x0 - a.x1);
   const dy = Math.max(0, a.y0 - b.y1, b.y0 - a.y1);
-  return Math.hypot(dx, dy);
+  const dz = Math.max(0, (a.z0 ?? 0) - (b.z1 ?? 0), (b.z0 ?? 0) - (a.z1 ?? 0));
+  return Math.hypot(dx, dy, dz);
 }
 
 function isBfsConnected(nodes, adj, targets) {
@@ -2100,6 +2129,7 @@ export function projectStoryboardForL3(storyboard) {
   }
   return {
     briefHash: storyboard.briefHash,
+    ...(storyboard.engine ? { engine: storyboard.engine } : {}),
     known: (storyboard.analysis?.known ?? []).map(({ id: kId, quote, scope }) => ({
       id: kId,
       quote,
@@ -2173,10 +2203,13 @@ export function sceneRequest(brief, storyboard, rigPlan, compiled = null, option
   auditRigAgainstStoryboard(storyboard, rigPlan, resolvedCompiled);
   const input = publicAuthorBrief(brief);
   const rigSummary = summarizeRigForWriter(rigPlan, resolvedCompiled);
-  const instructions = readFileSync(new URL('./writer-prompt.md', import.meta.url), 'utf8');
+  const engine = resolveEngine(opts.engine ?? storyboard.engine ?? DEFAULT_ENGINE);
+  const adapter = getEngineAdapter(engine);
+  const instructions = readFileSync(adapter.writerPromptPath, 'utf8');
   return {
     input,
     briefHash: storyboard.briefHash,
+    ...(engine !== DEFAULT_ENGINE ? { engine } : {}),
     storyboardForL3: projectStoryboardForL3(storyboard),
     rigSummary,
     ...(opts.compiledAudio ? { audioSummary: opts.compiledAudio.summary } : {}),

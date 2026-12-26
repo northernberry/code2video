@@ -50,7 +50,7 @@ function v3Error(code, message, detail = {}) {
 // ============================================================================
 // V3.1: Triage V1 + V2 Findings & Assemble L1/L2-Locked L3 Repair Packet
 // ============================================================================
-export function prepareL3RepairPacket(projectDir, v1Result = null, v2Audit = null) {
+export function prepareL3RepairPacket(projectDir, v1Result = null, v2Audit = null, { manifest = null } = {}) {
   // 1. Always verify frozen baseline integrity on disk (never trust stale receipts)
   const integrity = verifyV1Integrity(projectDir);
   const frozenHashes = hashDirectoryFiles(projectDir);
@@ -76,7 +76,7 @@ export function prepareL3RepairPacket(projectDir, v1Result = null, v2Audit = nul
 
   // 2. Validate V2 visual audit JSON strictly before accepting any visual findings
   if (v2Audit !== null && v2Audit !== undefined) {
-    const check = validateVisualAudit(v2Audit);
+    const check = validateVisualAudit(v2Audit, { manifest });
     if (!check.ok) {
       throw v3Error(
         'V3_INVALID_V2_AUDIT',
@@ -99,7 +99,9 @@ export function prepareL3RepairPacket(projectDir, v1Result = null, v2Audit = nul
           suspectedLayer: issue.suspectedLayer,
           targetIds: issue.targetIds,
           frames: issue.frames,
-          evidenceImage: issue.evidenceImage,
+          evidenceImage: issue.evidenceImage ?? null,
+          ...(issue.evidenceClip ? { evidenceClip: issue.evidenceClip } : {}),
+          ...(issue.timeRangeSec ? { timeRangeSec: issue.timeRangeSec } : {}),
           observation: issue.observation,
           expected: issue.expected,
           reason: `Non-L3 ${issue.severity} defect (${issue.suspectedLayer}) must be escalated upstream rather than patched in L3 Scene.jsx.`,
@@ -116,13 +118,29 @@ export function prepareL3RepairPacket(projectDir, v1Result = null, v2Audit = nul
     }
   }
 
-  // 3. Triage V1 runtime diagnostics (DOM binding / offstage leaks / NaN / counterfactual decoupling)
+  // 3. Triage V1 runtime diagnostics (DOM / counterfactual / audioCounterfactual / temporal)
   const v1Diags = [
     ...(v1Result?.dom?.diagnostics ?? []),
     ...(v1Result?.counterfactual?.diagnostics ?? []),
+    ...(v1Result?.audioCounterfactual?.diagnostics ?? []),
+    ...(v1Result?.videoCheck?.diagnostics ?? []),
+    ...(v1Result?.temporal?.diagnostics ?? []),
   ];
   for (const d of v1Diags) {
-    if (d.layer === 'L3_drawing' || d.code?.startsWith('V1_DOM_') || d.code === 'V1_SVG_NAN_ATTRIBUTE' || d.code?.startsWith('V1_COUNTERFACTUAL_')) {
+    // Explicit upstream layer (e.g. L2_relation for V1_DOM_CAMERA_FRUSTUM_CLIP, L2_audio for audio counterfactuals)
+    // ALWAYS escalates upstream rather than being forced into byte-locked L3 Scene.jsx repair!
+    const hasExplicitUpstreamLayer = Boolean(d.layer && d.layer !== 'L3_drawing' && d.layer !== 'binding_only');
+    const isL3Diagnostic =
+      !hasExplicitUpstreamLayer &&
+      (d.layer === 'L3_drawing' ||
+        d.code?.startsWith('V1_DOM_') ||
+        d.code === 'V1_SVG_NAN_ATTRIBUTE' ||
+        d.code?.startsWith('V1_COUNTERFACTUAL_') ||
+        d.code?.startsWith('V1B_TEMPORAL_') ||
+        d.code === 'V1B_VIDEO_FLICKER' ||
+        d.code === 'V1B_AV_EVENT_FROZEN_VISUAL');
+
+    if (isL3Diagnostic) {
       if (d.code === 'V1_COUNTERFACTUAL_NO_PROBE') {
         escalated.push({
           source: 'V1_counterfactual',
@@ -137,7 +155,7 @@ export function prepareL3RepairPacket(projectDir, v1Result = null, v2Audit = nul
       }
     } else {
       escalated.push({
-        source: 'V1',
+        source: d.code?.startsWith('V1_AUDIO_') ? 'V1_audio_counterfactual' : 'V1',
         severity: d.severity ?? 'critical',
         suspectedLayer: d.layer ?? 'L2_relation',
         code: d.code,
