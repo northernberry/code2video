@@ -67,13 +67,25 @@ export const EDIT_SCOPES = Object.freeze({
     mutable: Object.freeze(['audioOverrides', 'sfxPresets', 'narrationText', 'sceneCode']),
     locked: Object.freeze(['brief', 'rigPlanNonAudio']),
   }),
+  L2_editorial: Object.freeze({
+    mutable: Object.freeze(['editorialPatch']),
+    locked: Object.freeze(['brief', 'storyboard', 'rigPlanWorld', 'audioManifest', 'scene']),
+  }),
+  'L2_editorial+L2_audio': Object.freeze({
+    mutable: Object.freeze(['editorialPatch', 'audioOverrides', 'sfxPresets', 'narrationText']),
+    locked: Object.freeze(['brief', 'rigPlanWorld', 'scene']),
+  }),
+  'L2_editorial+L3_visual': Object.freeze({
+    mutable: Object.freeze(['editorialPatch', 'sceneCode']),
+    locked: Object.freeze(['brief', 'storyboard', 'rigPlanWorld', 'audioManifest']),
+  }),
   'L2_rig+L2_audio+L3_visual': Object.freeze({
-    mutable: Object.freeze(['rigPatch', 'audioOverrides', 'sfxPresets', 'narrationText', 'sceneCode']),
+    mutable: Object.freeze(['rigPatch', 'editorialPatch', 'audioOverrides', 'sfxPresets', 'narrationText', 'sceneCode']),
     locked: Object.freeze(['brief']),
   }),
 });
 
-const PATCH_PAYLOAD_KEYS = ['rigPatch', 'audioOverrides', 'sfxPresets', 'narrationText', 'storyboardCopyStyle', 'sceneCode'];
+const PATCH_PAYLOAD_KEYS = ['rigPatch', 'editorialPatch', 'audioOverrides', 'sfxPresets', 'narrationText', 'storyboardCopyStyle', 'sceneCode'];
 const SAFE_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 function editError(code, message, detail = {}) {
@@ -126,8 +138,34 @@ function hashDirectory(rootDir) {
   return out;
 }
 
+function loadGlbBuffersFromProject(projectDir, glbManifest) {
+  const out = {};
+  if (!glbManifest || typeof glbManifest !== 'object') return out;
+  for (const meta of Object.values(glbManifest)) {
+    const full = join(projectDir, meta.publicPath);
+    if (!existsSync(full)) {
+      throw editError('V3_EDIT_ASSET_MISSING', `Missing packaged GLB asset on disk: ${meta.publicPath}`, {
+        assetId: meta.id,
+        publicPath: meta.publicPath,
+      });
+    }
+    const buf = readFileSync(full);
+    out[meta.id] = buf;
+    out[meta.path] = buf;
+    out[meta.publicPath] = buf;
+  }
+  return out;
+}
+
+function stripEditorial(rigPlan) {
+  const cloned = structuredClone(rigPlan);
+  delete cloned.editorial;
+  return cloned;
+}
+
 function computeArtifactFingerprints(direction, sceneCode) {
   const nonAudioRig = direction?.rigPlan ? stripAudioEvents(direction.rigPlan) : null;
+  const worldRig = nonAudioRig ? stripEditorial(nonAudioRig) : null;
   const l2Proj = direction?.storyboard ? projectStoryboardForL2(direction.storyboard) : null;
   return {
     brief: direction?.brief ? digest(JSON.stringify(direction.brief)) : null,
@@ -135,6 +173,7 @@ function computeArtifactFingerprints(direction, sceneCode) {
     l2Projection: l2Proj ? digest(JSON.stringify(l2Proj)) : null,
     rigPlan: direction?.rigPlan ? digest(JSON.stringify(direction.rigPlan)) : null,
     rigPlanNonAudio: nonAudioRig ? digest(JSON.stringify(nonAudioRig)) : null,
+    rigPlanWorld: worldRig ? digest(JSON.stringify(worldRig)) : null,
     audioManifest: direction?.audioManifest ? digest(JSON.stringify(direction.audioManifest)) : null,
     audioPlan: direction?.audioPlan ? digest(JSON.stringify(direction.audioPlan)) : null,
     mixWav: direction?.hashes?.mixWav ?? null,
@@ -216,6 +255,7 @@ export function inspectProjectForEdit(projectDir) {
       events: rawRig.events ?? [],
       compiledEvents: { ...compiled.events },
       camera: rawRig.camera ?? null,
+      editorial: rawRig.editorial ?? null,
     },
     audio: audioSummary,
     sceneStats: {
@@ -290,7 +330,53 @@ export function applyRigPatch(baseRawRig, rigPatch) {
     }
     next.camera = cam;
   }
+  if (rigPatch.editorial !== undefined) {
+    next.editorial = rigPatch.editorial === null ? undefined : structuredClone(rigPatch.editorial);
+    if (next.editorial === undefined) delete next.editorial;
+  }
   assertNoHandDeclaredAudioEvents(next);
+  return next;
+}
+
+export function applyEditorialPatch(baseRawRig, editorialPatch) {
+  const next = structuredClone(baseRawRig);
+  if (editorialPatch === null) {
+    delete next.editorial;
+    return next;
+  }
+  if (!editorialPatch || typeof editorialPatch !== 'object') return next;
+  if (editorialPatch._replace === true) {
+    const clean = structuredClone(editorialPatch);
+    delete clean._replace;
+    next.editorial = clean;
+    return next;
+  }
+  const ed = structuredClone(next.editorial ?? {});
+  if (editorialPatch.worldFrames !== undefined) ed.worldFrames = editorialPatch.worldFrames;
+  if (editorialPatch.cameras && typeof editorialPatch.cameras === 'object') {
+    ed.cameras = structuredClone(ed.cameras ?? {});
+    for (const [cid, cPatch] of Object.entries(editorialPatch.cameras)) {
+      if (cPatch === null || cPatch?._delete === true) {
+        delete ed.cameras[cid];
+      } else {
+        const cur = ed.cameras[cid] ?? {};
+        const { drivers: drvPatch, ...rest } = cPatch;
+        const merged = { ...cur, ...structuredClone(rest) };
+        if (drvPatch !== undefined) {
+          merged.drivers = Array.isArray(drvPatch)
+            ? structuredClone(drvPatch)
+            : patchByIdList(cur.drivers ?? [], drvPatch);
+        }
+        ed.cameras[cid] = merged;
+      }
+    }
+  }
+  if (Array.isArray(editorialPatch.shots)) {
+    ed.shots = structuredClone(editorialPatch.shots);
+  } else if (editorialPatch.shots && typeof editorialPatch.shots === 'object') {
+    ed.shots = patchByIdList(ed.shots ?? [], editorialPatch.shots);
+  }
+  next.editorial = ed;
   return next;
 }
 
@@ -387,6 +473,10 @@ function buildEffectiveAudioOverrides(baseAudioPlan, baseManifest, audioOverride
         entry.edge = clip.trigger.edge;
       }
       if (clip.trigger?.offsetFrames) entry.offsetFrames = clip.trigger.offsetFrames;
+      if (clip.editorialOccurrence !== undefined) entry.editorialOccurrence = clip.editorialOccurrence;
+      if (clip.editorialSpeedPitch !== undefined) entry.editorialSpeedPitch = clip.editorialSpeedPitch;
+      if (clip.modulateByEntity !== undefined) entry.modulateByEntity = clip.modulateByEntity;
+      if (clip.physicsModulation !== undefined) entry.physicsModulation = structuredClone(clip.physicsModulation);
       cueMap[clip.cueId] = entry;
     } else if (clip.bus === 'bgm') {
       bgm = { gainDb: clip.gainDb, duckDb: clip.duckDb, loop: clip.loop };
@@ -419,7 +509,16 @@ function buildEffectiveAudioOverrides(baseAudioPlan, baseManifest, audioOverride
     bgm = { ...bgm, ...audioOverrides.bgm };
   }
 
-  return { narration: narMap, cues: cueMap, bgm };
+  const masterTargetLufs = Number.isFinite(audioOverrides?.masterTargetLufs)
+    ? audioOverrides.masterTargetLufs
+    : (Number.isFinite(baseAudioPlan?.masterTargetLufs) ? baseAudioPlan.masterTargetLufs : undefined);
+
+  return {
+    narration: narMap,
+    cues: cueMap,
+    bgm,
+    ...(masterTargetLufs !== undefined ? { masterTargetLufs } : {}),
+  };
 }
 
 // ============================================================================
@@ -543,6 +642,22 @@ export function computeCausalDiff(baseCompiled, editedCompiled, baseCompiledAudi
         if (cameraFirstChanged === null) cameraFirstChanged = f;
         cameraLastChanged = f;
       }
+    }
+
+    // Compare editorial shot metadata (shotId, worldFrame, hudOnly, pip, transition)
+    const eb = sb.editorial ?? null;
+    const ee = se.editorial ?? null;
+    if (Boolean(eb) !== Boolean(ee)) {
+      frameRigChanged = true;
+    } else if (eb && ee) {
+      const edDiff =
+        eb.shotId !== ee.shotId ||
+        Math.abs((eb.worldFrame ?? 0) - (ee.worldFrame ?? 0)) > 1e-3 ||
+        Boolean(eb.hudOnly) !== Boolean(ee.hudOnly) ||
+        JSON.stringify(eb.pip?.rect ?? null) !== JSON.stringify(ee.pip?.rect ?? null) ||
+        eb.pip?.camera !== ee.pip?.camera ||
+        (eb.transition?.progress ?? 1) !== (ee.transition?.progress ?? 1);
+      if (edDiff) frameRigChanged = true;
     }
 
     // Compare read-only per-frame audio envelope (in case Scene.jsx draws an audio RMS meter!)
@@ -685,6 +800,7 @@ export function applySurgicalEdit(baseProjectDir, editSpec, workDir, options = {
   let nextSceneCode = baseSceneCode;
   let nextAudioManifest = baseDirection.audioManifest ? structuredClone(baseDirection.audioManifest) : null;
   let nextSourceBuffers = audioActive ? loadSourceBuffersFromProject(baseProjectDir, nextAudioManifest) : null;
+  const nextGlbBuffers = baseDirection.glbManifest ? loadGlbBuffersFromProject(baseProjectDir, baseDirection.glbManifest) : null;
   let nextAudioPlan = baseDirection.audioPlan ? structuredClone(baseDirection.audioPlan) : null;
 
   if (editSpec.storyboardCopyStyle) {
@@ -692,6 +808,9 @@ export function applySurgicalEdit(baseProjectDir, editSpec, workDir, options = {
   }
   if (editSpec.rigPatch) {
     nextRawRig = applyRigPatch(nextRawRig, editSpec.rigPatch);
+  }
+  if (editSpec.editorialPatch !== undefined) {
+    nextRawRig = applyEditorialPatch(nextRawRig, editSpec.editorialPatch);
   }
   if (editSpec.sceneCode) {
     nextSceneCode = applyScenePatch(baseSceneCode, editSpec.sceneCode);
@@ -829,6 +948,7 @@ export function applySurgicalEdit(baseProjectDir, editSpec, workDir, options = {
           sourceBuffers: nextSourceBuffers,
         }
       : {}),
+    ...(nextGlbBuffers ? { glbBuffers: nextGlbBuffers } : {}),
   });
 
   const snapshotDir = join(workDir, editLabel);

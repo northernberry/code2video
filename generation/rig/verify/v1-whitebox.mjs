@@ -65,6 +65,7 @@ const MIME = {
   '.woff2': 'font/woff2',
   '.mp4': 'video/mp4',
   '.wav': 'audio/wav',
+  '.glb': 'model/gltf-binary',
 };
 
 const TIME_EXPR_RE = /^([A-Za-z][A-Za-z0-9_-]{0,63}(?:\.[A-Za-z][A-Za-z0-9_-]{0,63})?)(?:\+(\d+))?$/;
@@ -515,12 +516,17 @@ function inspectFrameGeometryAndSvg({ keys, stageWidth, stageHeight }) {
       coordSpace = 'stage';
     }
 
+    const occludedBy = n.getAttribute('data-c2v-occluded-by') || null;
+    const occRatioRaw = n.getAttribute('data-c2v-occlusion-ratio');
+    const occlusionRatio = occRatioRaw !== null && Number.isFinite(Number(occRatioRaw)) ? Number(occRatioRaw) : null;
+
     boxes[key] = {
       tag: n.localName,
       coordSpace,
       stageBox,
       ...(rawStageBox ? { rawStageBox } : {}),
       ...(nearClipped ? { nearClipped: true } : {}),
+      ...(occludedBy ? { occludedBy, occlusionRatio } : {}),
       sceneBox,
       ...(sceneBox3 ? { sceneBox3, centerScene3D: [sceneBox3[0] + sceneBox3[3] / 2, sceneBox3[1] + sceneBox3[4] / 2, sceneBox3[2] + sceneBox3[5] / 2] } : {}),
       centerStage: [stageBox[0] + stageBox[2] / 2, stageBox[1] + stageBox[3] / 2],
@@ -530,6 +536,7 @@ function inspectFrameGeometryAndSvg({ keys, stageWidth, stageHeight }) {
 
   // ---- Generic SVG Text & Container Layout Invariants (clipPath- & opacity-aware) ----
   const textLayoutIssues = [];
+  const domSafeZones = [];
   const svgRoot = stage.querySelector('svg');
   if (svgRoot) {
     const toStageRect = r => [
@@ -669,6 +676,7 @@ function inspectFrameGeometryAndSvg({ keys, stageWidth, stageHeight }) {
         : null;
 
       if (el.localName === 'rect') {
+        if (el.getAttribute('data-c2v-editorial-transition') === '1') continue;
         if (visBox[2] < 16 || visBox[3] < 10) continue;
         const cs = getComputedStyle(el);
         const fillVal = el.getAttribute('fill') ?? cs.fill ?? '';
@@ -862,11 +870,26 @@ function inspectFrameGeometryAndSvg({ keys, stageWidth, stageHeight }) {
         }
       }
     }
+
+    for (const szEl of svgRoot.querySelectorAll('[data-c2v-safe-zone]')) {
+      if (effectiveVisibility(szEl) < 0.12) continue;
+      const r = szEl.getBoundingClientRect();
+      if (!(r.width > 1 && r.height > 1)) continue;
+      const box = toStageRect(r);
+      const rawEx = (szEl.getAttribute('data-c2v-safe-exclude') || '').trim();
+      const excludeEntities = rawEx ? rawEx.split(',').map(s => s.trim()).filter(Boolean) : [];
+      domSafeZones.push({
+        id: szEl.getAttribute('data-c2v-safe-zone') || `dom_safe_${domSafeZones.length}`,
+        box: box.map(v => +v.toFixed(2)),
+        excludeEntities,
+      });
+    }
   }
 
   return {
     nanIssues,
     textLayoutIssues,
+    domSafeZones,
     cameraPresent: Boolean(cameraEl),
     cameraMatrix: cameraCtm ? [cameraCtm.a, cameraCtm.b, cameraCtm.c, cameraCtm.d, cameraCtm.e, cameraCtm.f] : null,
     boxes,
@@ -914,13 +937,35 @@ export async function openProjectCaptureSession(projectDir, { chromePath, browse
     const activeBrowser =
       browser ?? (ownedBrowser = await chromium.launch({ executablePath: resolveChromePath(chromePath), headless: true }));
 
+    let vpWidth = 960;
+    let vpHeight = 540;
+    try {
+      const dirPath = join(dir, 'direction.json');
+      if (existsSync(dirPath)) {
+        const dirJson = readJSON(dirPath);
+        const dw = Number(dirJson?.brief?.delivery?.width);
+        const dh = Number(dirJson?.brief?.delivery?.height);
+        if (Number.isFinite(dw) && dw > 0 && Number.isFinite(dh) && dh > 0) {
+          if (dw >= dh) {
+            vpWidth = 960;
+            vpHeight = Math.max(360, Math.round((960 * dh) / dw));
+          } else {
+            vpHeight = 960;
+            vpWidth = Math.max(360, Math.round((960 * dw) / dh));
+          }
+        }
+      }
+    } catch {
+      // Fallback to 960x540 when direction.json is absent (generic Remotion fixtures)
+    }
+
     return {
       browser: activeBrowser,
       close,
       async captureFrames(frameList, { override = {}, inspectFrame = null, audioClearance = null } = {}) {
         const sortedFrames = [...new Set(frameList)].sort((a, b) => a - b);
         const targetSet = new Set(sortedFrames);
-        const context = await activeBrowser.newContext({ viewport: { width: 960, height: 540 }, serviceWorkers: 'block' });
+        const context = await activeBrowser.newContext({ viewport: { width: vpWidth, height: vpHeight }, serviceWorkers: 'block' });
         try {
           const page = await context.newPage();
           const issues = new Set();
@@ -1169,6 +1214,54 @@ export function verifyV1Integrity(projectDir) {
       computedHashes[engineAdapter.runtimeFile.hashKey] = digest(readFileSync(rtPath, 'utf8'));
     }
     hashFields.push(engineAdapter.runtimeFile.hashKey);
+  }
+
+  // Verify declared GLB binary assets on disk if rigPlan.assets is present
+  if (Array.isArray(direction.rigPlan?.assets) && direction.rigPlan.assets.length > 0) {
+    const glbManifest = direction.glbManifest ?? null;
+    if (!glbManifest || typeof glbManifest !== 'object') {
+      diagnostics.push({
+        code: 'V1_GLB_MANIFEST_MISSING',
+        severity: 'critical',
+        layer: 'L1_L2_integrity',
+        message: 'rigPlan.assets is declared but direction.glbManifest is missing',
+      });
+    } else {
+      const recomputedGlb = {};
+      for (const a of direction.rigPlan.assets) {
+        const meta = glbManifest[a.id];
+        const relPath = a.path.startsWith('public/') ? a.path.slice(7) : a.path;
+        const publicPath = `public/${relPath}`;
+        const diskPath = join(projectDir, publicPath);
+        if (!meta || !existsSync(diskPath)) {
+          diagnostics.push({
+            code: 'V1_GLB_ASSET_MISSING',
+            severity: 'critical',
+            layer: 'L1_L2_integrity',
+            assetId: a.id,
+            publicPath,
+            message: `Missing preloaded GLB asset on disk: ${publicPath}`,
+          });
+          continue;
+        }
+        const buf = readFileSync(diskPath);
+        const sha = digest(buf);
+        if (sha !== meta.sha256) {
+          diagnostics.push({
+            code: 'V1_GLB_ASSET_MISMATCH',
+            severity: 'critical',
+            layer: 'L1_L2_integrity',
+            assetId: a.id,
+            expected: meta.sha256,
+            actual: sha,
+            message: `GLB asset "${a.id}" SHA-256 mismatch on disk`,
+          });
+        }
+        recomputedGlb[a.id] = { id: a.id, path: relPath, publicPath, bytes: buf.length, sha256: sha };
+      }
+      computedHashes.glbAssets = digest(JSON.stringify(recomputedGlb));
+      hashFields.push('glbAssets');
+    }
   }
 
   const hashChecks = {};
@@ -1952,6 +2045,8 @@ export async function verifyV1Dom(
     const nanIssues = [];
     const textLayoutIssues = [];
     const frustumClipIssues = [];
+    const hudCollisionIssues = [];
+    const occlusionIssues = [];
     let totalExpectedVisibleChecks = 0;
     let locatedCount = 0;
 
@@ -1959,13 +2054,16 @@ export async function verifyV1Dom(
       const f = raw.frame;
       const beat = dirData.storyboard.beats.find(b => f >= b.start && f < b.end) ?? null;
       const snap = comp(f);
+      const isHudOnly = Boolean(snap?.editorial?.hudOnly);
       const { bindings, nanIssues: frameNans, textLayoutIssues: frameTextIssues = [], cameraPresent, cameraMatrix, boxes } = raw.data;
       const expectedVisible = [];
       const expectedOffstage = [];
 
-      for (const k of declaredKeys) {
-        if (isKeyVisibleInRig(k, snap)) expectedVisible.push(k);
-        else expectedOffstage.push(k);
+      if (!isHudOnly) {
+        for (const k of declaredKeys) {
+          if (isKeyVisibleInRig(k, snap)) expectedVisible.push(k);
+          else expectedOffstage.push(k);
+        }
       }
 
       const sampleObj = {
@@ -2028,8 +2126,8 @@ export async function verifyV1Dom(
         }
       }
 
-      // Optional declarative L2 camera.keepInFrame frustum check (uses unclamped rawStageBox & nearClipped when available!)
-      const keepInFrame = snap?.camera?.keepInFrame ?? [];
+      // Optional declarative L2 camera.keepInFrame frustum check (skipped on editorial hudOnly frames)
+      const keepInFrame = isHudOnly ? [] : (snap?.camera?.keepInFrame ?? []);
       if (keepInFrame.length > 0 && targetFrameSet.has(f)) {
         const sw = capture.stage.width;
         const sh = capture.stage.height;
@@ -2057,6 +2155,98 @@ export async function verifyV1Dom(
           }
         }
       }
+      // Optional 3D-to-2D HUD safe-zone collision check (declarative camera.safeZones + L3 [data-c2v-safe-zone])
+      const activeSafeZones = [
+        ...(snap?.camera?.safeZones ?? []).map(z => ({
+          id: z.id,
+          box: [z.x, z.y, z.w, z.h],
+          excludeEntities: z.excludeEntities ?? [],
+          source: 'rig_camera',
+        })),
+        ...(raw.data?.domSafeZones ?? []).map(z => ({
+          id: z.id,
+          box: z.box,
+          excludeEntities: z.excludeEntities ?? [],
+          source: 'dom_hud',
+        })),
+      ];
+      if (!isHudOnly && activeSafeZones.length > 0 && targetFrameSet.has(f)) {
+        const topKeys = declaredKeys.filter(k => !k.includes('.'));
+        for (const sz of activeSafeZones) {
+          const [zx, zy, zw, zh] = sz.box;
+          const excludeSet = new Set(sz.excludeEntities);
+          for (const k of topKeys) {
+            if (excludeSet.has(k) || !isKeyVisibleInRig(k, snap)) continue;
+            const b = raw.data?.boxes?.[k];
+            const eb = b?.rawStageBox ?? b?.stageBox ?? null;
+            if (!Array.isArray(eb)) continue;
+            const [bx, by, bw, bh] = eb;
+            const ix0 = Math.max(zx, bx);
+            const iy0 = Math.max(zy, by);
+            const ix1 = Math.min(zx + zw, bx + bw);
+            const iy1 = Math.min(zy + zh, by + bh);
+            const iw = ix1 - ix0;
+            const ih = iy1 - iy0;
+            if (iw > 4 && ih > 4) {
+              hudCollisionIssues.push({
+                frame: f,
+                beatId: beat?.id ?? null,
+                safeZoneId: sz.id,
+                source: sz.source,
+                entity: k,
+                safeZoneBox: sz.box.map(v => +v.toFixed(1)),
+                entityStageBox: eb.map(v => +v.toFixed(1)),
+                overlapPx: [+iw.toFixed(1), +ih.toFixed(1)],
+              });
+            }
+          }
+        }
+      }
+      // Optional transparent/cutaway-aware mesh-level occlusion check (populated by RigThreeStage when camera.checkOcclusion is declared)
+      const checkOcc = isHudOnly ? [] : (snap?.camera?.checkOcclusion ?? []);
+      if (checkOcc.length > 0 && targetFrameSet.has(f)) {
+        for (const k of checkOcc) {
+          if (!isKeyVisibleInRig(k, snap)) continue;
+          const b = raw.data?.boxes?.[k];
+          if (b?.occludedBy) {
+            occlusionIssues.push({
+              frame: f,
+              beatId: beat?.id ?? null,
+              entity: k,
+              occludedBy: b.occludedBy,
+              occlusionRatio: b.occlusionRatio ?? 1,
+            });
+          }
+        }
+      }
+    }
+
+    if (occlusionIssues.length > 0) {
+      diagnostics.push({
+        code: 'V1_DOM_ANCHOR_OCCLUDED',
+        severity: 'major',
+        layer: 'L2_relation',
+        count: occlusionIssues.length,
+        examples: occlusionIssues.slice(0, 10),
+        message: `Target entity line-of-sight occluded by opaque unclipped geometry (${occlusionIssues
+          .slice(0, 5)
+          .map(x => `${x.entity}<-${x.occludedBy}@f${x.frame}`)
+          .join(', ')})`,
+      });
+    }
+
+    if (hudCollisionIssues.length > 0) {
+      diagnostics.push({
+        code: 'V1_DOM_3D_HUD_COLLISION',
+        severity: 'major',
+        layer: 'L2_relation',
+        count: hudCollisionIssues.length,
+        examples: hudCollisionIssues.slice(0, 10),
+        message: `3D/managed entity collided with declared HUD safe zone (${hudCollisionIssues
+          .slice(0, 5)
+          .map(x => `${x.entity}->${x.safeZoneId}@f${x.frame}`)
+          .join(', ')})`,
+      });
     }
 
     if (frustumClipIssues.length > 0) {
@@ -2284,6 +2474,8 @@ export async function verifyV1Dom(
       bindingFailures.length === 0 &&
       offstageLeaks.length === 0 &&
       frustumClipIssues.length === 0 &&
+      hudCollisionIssues.length === 0 &&
+      occlusionIssues.length === 0 &&
       (!checkTextLayout || textLayoutIssues.length === 0) &&
       (!audioClearanceReport || audioClearanceReport.ok);
 
@@ -2297,6 +2489,8 @@ export async function verifyV1Dom(
       nanIssues,
       textLayoutIssues,
       frustumClipIssues,
+      hudCollisionIssues,
+      occlusionIssues,
       bindingSummary: {
         totalExpectedVisibleChecks,
         locatedCount,
@@ -2549,6 +2743,7 @@ export function generateCounterfactualProbes(rigPlan, compiled = null, { maxProb
     for (const f of evalFrames) {
       const baseSnap = baseCompiled(f);
       const pertSnap = pertCompiled(f);
+      if (baseSnap?.editorial?.hudOnly || pertSnap?.editorial?.hudOnly) continue;
 
       // Ensure visibility set is identical at f (no discrete appear/disappear jump)
       let visibilityChanged = false;
@@ -2825,8 +3020,8 @@ export async function verifyV1Counterfactual(
     probes ?? generateCounterfactualProbes(dirData.rigPlan, comp, { maxProbes, storyboard: dirData.storyboard });
 
   if (!activeProbes.length) {
-    if (outgoing.size === 0) {
-      return { ok: true, skipped: true, reason: 'no_rig_dependencies', probes: [], diagnostics: [] };
+    if (maxProbes === 0 || outgoing.size === 0) {
+      return { ok: true, skipped: true, reason: maxProbes === 0 ? 'max_probes_zero' : 'no_rig_dependencies', probes: [], diagnostics: [] };
     }
     return {
       ok: false,
@@ -3193,16 +3388,21 @@ export function verifyV1AudioCounterfactual(direction, compiled = null) {
             } catch {
               continue;
             }
-            // Check ALL dynamic realizers of this L1 event
+            // Check ALL dynamic realizers of this L1 event (in world-clock space when editorial is active!)
+            const baseWorldEvents = baseCompiled.worldEvents ?? baseCompiled.events;
+            const pertWorldEvents = pertCompiled.worldEvents ?? pertCompiled.events;
             const shiftedRealizer = dynamicEvents.find(
               evId =>
-                Number.isInteger(baseCompiled.events[evId]) &&
-                Number.isInteger(pertCompiled.events[evId]) &&
-                pertCompiled.events[evId] !== baseCompiled.events[evId]
+                Number.isInteger(baseWorldEvents[evId]) &&
+                Number.isInteger(pertWorldEvents[evId]) &&
+                pertWorldEvents[evId] !== baseWorldEvents[evId]
             );
             if (!shiftedRealizer) continue;
 
-            const deltaF = pertCompiled.events[shiftedRealizer] - baseCompiled.events[shiftedRealizer];
+            const deltaWorld = pertWorldEvents[shiftedRealizer] - baseWorldEvents[shiftedRealizer];
+            const deltaF = Number.isInteger(baseCompiled.events[shiftedRealizer]) && Number.isInteger(pertCompiled.events[shiftedRealizer])
+              ? pertCompiled.events[shiftedRealizer] - baseCompiled.events[shiftedRealizer]
+              : deltaWorld;
             let pertAudio;
             try {
               pertAudio = compileAudioPlan(pertCompiled, audioPlan, audioManifest, beats);
@@ -3219,6 +3419,7 @@ export function verifyV1AudioCounterfactual(direction, compiled = null) {
                 prop,
                 delta,
                 scope: scopeId ? `driver:${scopeId}` : 'global',
+                worldEventDelta: deltaWorld,
                 eventDelta: deltaF,
                 status: 'fail',
                 error: err.message,
@@ -3240,13 +3441,26 @@ export function verifyV1AudioCounterfactual(direction, compiled = null) {
             for (const baseClip of matchedClips) {
               const pertClip = pertClipById.get(baseClip.id);
               const audioDelta = pertClip ? pertClip.masterIn - baseClip.masterIn : null;
-              const matchedShift = audioDelta === deltaF;
+              // Under dual-clock editorial, compute exact expected edit-frame shift for this clip's observing shot (scales by 1/speed!)
+              let expectedDelta = deltaF;
+              if (baseCompiled.hasEditorial && baseClip.editorialShotId) {
+                const pertOccs = (pertCompiled.editorial?.eventOccurrences?.[shiftedRealizer] ?? []).filter(
+                  o => o.audioMode !== 'mute_world_sfx'
+                );
+                const matchedPertOcc = pertOccs.find(o => o.shotId === baseClip.editorialShotId) ?? pertOccs[0] ?? null;
+                if (matchedPertOcc) {
+                  const off = baseClip.trigger?.offsetFrames ?? 0;
+                  expectedDelta = matchedPertOcc.editFrame + off - baseClip.masterIn;
+                }
+              }
+              const matchedShift = audioDelta === expectedDelta;
               clipResults.push({
                 clipId: baseClip.id,
                 baseAudioFrame: baseClip.masterIn,
                 perturbedAudioFrame: pertClip?.masterIn ?? null,
                 audioDelta,
-                expectedDelta: deltaF,
+                expectedDelta,
+                ...(baseClip.editorialSpeed && baseClip.editorialSpeed !== 1 ? { editorialSpeed: baseClip.editorialSpeed } : {}),
                 ok: matchedShift,
               });
               if (!matchedShift) {
@@ -3261,11 +3475,12 @@ export function verifyV1AudioCounterfactual(direction, compiled = null) {
                   rootEntity: entityId,
                   prop,
                   delta,
-                  eventDelta: deltaF,
+                  worldEventDelta: deltaWorld,
+                  eventDelta: expectedDelta,
                   audioDelta,
                   message:
                     `Audiovisual causality broken for cue "${cue.id}" (L1 event "${cue.event}"): ` +
-                    `dynamic realizer "${shiftedRealizer}" shifted by ${deltaF >= 0 ? '+' : ''}${deltaF}f under ${entityId}.${prop} (${delta}), ` +
+                    `dynamic realizer "${shiftedRealizer}" shifted by ${deltaWorld >= 0 ? '+' : ''}${deltaWorld}f world (${expectedDelta >= 0 ? '+' : ''}${expectedDelta}f edit) under ${entityId}.${prop} (${delta}), ` +
                     `but audio clip "${baseClip.id}" shifted by ${audioDelta}f`,
                 });
               }
@@ -3576,19 +3791,21 @@ function temporalMedian(arr) {
 export function extractTemporalContext(direction, compiled = null) {
   const declared = new Set();
   const declaredEventSet = new Set();
+  const declaredFreezeRanges = [];
   for (const b of direction?.storyboard?.beats ?? []) {
     if (Number.isInteger(b?.start)) declared.add(b.start);
     if (Number.isInteger(b?.end)) declared.add(b.end);
   }
-  // Always independently recompute events from rigPlan (never trust receiptOnly wrapper blindly!)
-  let resolvedEvents = compiled?.events ?? null;
-  if (!resolvedEvents && direction?.rigPlan) {
+  // Always independently recompute rig (including Editorial Shot Graph cut points & freeze ranges!)
+  let comp = compiled;
+  if (!comp && direction?.rigPlan) {
     try {
-      resolvedEvents = compileRig(direction.rigPlan).events;
+      comp = compileRig(direction.rigPlan);
     } catch {
-      resolvedEvents = null;
+      comp = null;
     }
   }
+  let resolvedEvents = comp?.events ?? null;
   if (!resolvedEvents && direction?.compiledEvents) {
     const rawEv = direction.compiledEvents.events ?? direction.compiledEvents;
     if (rawEv && typeof rawEv === 'object') resolvedEvents = rawEv;
@@ -3601,6 +3818,18 @@ export function extractTemporalContext(direction, compiled = null) {
       }
     }
   }
+  // Dual-clock Editorial cuts & intentional speed===0 freeze windows
+  if (comp?.hasEditorial && comp.editorial) {
+    for (const cf of comp.editorial.cutFrames ?? []) {
+      if (Number.isInteger(cf)) {
+        declared.add(cf);
+        declaredEventSet.add(cf);
+      }
+    }
+    for (const fr of comp.editorial.freezeRanges ?? []) {
+      if (Array.isArray(fr) && fr.length === 2) declaredFreezeRanges.push([fr[0], fr[1]]);
+    }
+  }
 
   const dynamicAvEvents = [];
   if (direction?.rigPlan && resolvedEvents) {
@@ -3609,7 +3838,16 @@ export function extractTemporalContext(direction, compiled = null) {
     for (const clip of direction?.audioPlan?.clips ?? []) {
       const ev = clip?.trigger?.event;
       const offset = Number.isInteger(clip?.trigger?.offsetFrames) ? clip.trigger.offsetFrames : 0;
-      if (typeof ev === 'string' && dynamicEvents.has(ev) && Number.isInteger(resolvedEvents[ev])) {
+      if (typeof ev !== 'string' || !dynamicEvents.has(ev)) continue;
+      if (comp?.hasEditorial && comp.editorial?.eventOccurrences?.[ev]) {
+        for (const occ of comp.editorial.eventOccurrences[ev]) {
+          if (occ.audioMode === 'mute_world_sfx' || occ.hudOnly || occ.speed === 0) continue;
+          const frame = occ.editFrame + offset;
+          const key = `${ev}@${frame}`;
+          if (!cuesByEventKey.has(key)) cuesByEventKey.set(key, { eventId: ev, frame, cueIds: [] });
+          cuesByEventKey.get(key).cueIds.push(clip.cueId ?? clip.id);
+        }
+      } else if (Number.isInteger(resolvedEvents[ev])) {
         const frame = resolvedEvents[ev] + offset;
         const key = `${ev}@${frame}`;
         if (!cuesByEventKey.has(key)) cuesByEventKey.set(key, { eventId: ev, frame, cueIds: [] });
@@ -3624,6 +3862,7 @@ export function extractTemporalContext(direction, compiled = null) {
   return {
     declaredFrames: [...declared].sort((a, b) => a - b),
     declaredEventFrames: [...declaredEventSet].sort((a, b) => a - b),
+    declaredFreezeRanges,
     dynamicAvEvents,
   };
 }
@@ -3631,7 +3870,7 @@ export function extractTemporalContext(direction, compiled = null) {
 export async function verifyV1Temporal(
   mediaPath,
   {
-    scale = '96:54',
+    scale = 'auto',
     spikeMadThreshold = 5.0,
     twoFrameSpikeThreshold = 8.0,
     tileSpikeMadThreshold = 18.0,
@@ -3650,6 +3889,7 @@ export async function verifyV1Temporal(
     avResponseMinMad = 0.05,
     declaredFrames = [],
     declaredEventFrames = [],
+    declaredFreezeRanges = [],
     dynamicAvEvents = [],
     checkStepJitter = true,
     checkAvEventResponse = true,
@@ -3681,7 +3921,26 @@ export async function verifyV1Temporal(
 
   const tmp = await mkdtemp(join(tmpdir(), 'c2v-v1b-video-'));
   try {
-    execFf('ffmpeg', ['-y', '-v', 'error', '-i', absMedia, '-vf', `scale=${scale}`, join(tmp, 'f%05d.png')]);
+    let resolvedScale = scale;
+    if (!resolvedScale || resolvedScale === 'auto') {
+      resolvedScale = '96:54';
+      try {
+        const pr = execFf('ffprobe', [
+          '-v', 'error', '-select_streams', 'v:0',
+          '-show_entries', 'stream=width,height', '-of', 'csv=p=0:s=x', absMedia,
+        ], { encoding: 'utf8', timeout: 15000 }).trim();
+        const [vw, vh] = pr.split('x').map(Number);
+        if (Number.isFinite(vw) && vw > 0 && Number.isFinite(vh) && vh > 0) {
+          const maxSide = Math.max(vw, vh);
+          const sw = Math.max(16, Math.round((96 * vw) / maxSide / 2) * 2);
+          const sh = Math.max(16, Math.round((96 * vh) / maxSide / 2) * 2);
+          resolvedScale = `${sw}:${sh}`;
+        }
+      } catch {
+        resolvedScale = '96:54';
+      }
+    }
+    execFf('ffmpeg', ['-y', '-v', 'error', '-i', absMedia, '-vf', `scale=${resolvedScale}`, join(tmp, 'f%05d.png')]);
     const files = readdirSync(tmp)
       .filter(f => f.endsWith('.png'))
       .sort();
@@ -3972,10 +4231,13 @@ export async function verifyV1Temporal(
       }
     }
 
-    // 2b. Periodic duplicate-frame / dropped-frame cadence stutter (e.g., 20fps 3:2 move-move-freeze)
+    // 2b. Periodic duplicate-frame / dropped-frame cadence stutter (exempting intentional editorial speed===0 freeze ranges!)
+    const isInDeclaredFreeze = f =>
+      Array.isArray(declaredFreezeRanges) &&
+      declaredFreezeRanges.some(([a, b]) => f >= a - 1 && f <= b);
     const freezeNotches = [];
     for (let f = 2; f < totalFrames - 2; f++) {
-      if (transientFrameSet.has(f) || isNearDeclared(f)) continue;
+      if (transientFrameSet.has(f) || isNearDeclared(f) || isInDeclaredFreeze(f)) continue;
       const prevM = m[f - 1];
       const nextM = m[f + 1];
       const minAdj = Math.min(prevM, nextM);
@@ -4190,6 +4452,7 @@ export async function verifyV1RenderedAudio(projectDir, mediaPath, options = {})
       fps,
       declaredFrames: temporalCtx.declaredFrames,
       declaredEventFrames: temporalCtx.declaredEventFrames,
+      declaredFreezeRanges: temporalCtx.declaredFreezeRanges,
       dynamicAvEvents: temporalCtx.dynamicAvEvents,
       checkStepJitter: options.checkStepJitter !== false,
       checkAvEventResponse: options.checkAvEventResponse !== false,

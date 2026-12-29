@@ -16,7 +16,46 @@ export const CANONICAL_CHANNELS = 2;
 export const MAX_AUDIO_DURATION_S = 300;
 export const AUDIO_ASSET_VERSION = 'c2v-audio-assets-v1';
 
+export const FOLEY_FAMILIES = Object.freeze({
+  friction: Object.freeze(['chalk_stroke', 'pencil_stroke', 'paper_rustle', 'slide']),
+  mechanical: Object.freeze(['click', 'tick', 'servo', 'detent', 'spring', 'launch', 'studio_servo', 'studio_detent', 'studio_spring', 'studio_launch', 'studio_slide']),
+  impact: Object.freeze(['impact', 'bite', 'pop', 'studio_impact']),
+  tonal: Object.freeze(['chime', 'whoosh', 'studio_riser']),
+  ambient: Object.freeze(['ambient_room', 'warm_pad', 'minimal_pulse']),
+});
+
+export function getPresetFamily(preset) {
+  const p = String(preset || '').toLowerCase().trim();
+  for (const [family, presets] of Object.entries(FOLEY_FAMILIES)) {
+    if (presets.includes(p)) return family;
+  }
+  return 'unknown';
+}
+
 const SFX_KIND_TO_PRESET = {
+  friction: 'chalk_stroke',
+  mechanical: 'studio_detent',
+  tonal: 'chime',
+  ambient: 'ambient_room',
+  chalk: 'chalk_stroke',
+  chalk_stroke: 'chalk_stroke',
+  write: 'chalk_stroke',
+  writing: 'chalk_stroke',
+  board: 'chalk_stroke',
+  pencil: 'pencil_stroke',
+  pencil_stroke: 'pencil_stroke',
+  sketch: 'pencil_stroke',
+  draw: 'pencil_stroke',
+  drawing: 'pencil_stroke',
+  crayon: 'pencil_stroke',
+  stroke: 'pencil_stroke',
+  scrape: 'chalk_stroke',
+  paper: 'paper_rustle',
+  paper_rustle: 'paper_rustle',
+  page: 'paper_rustle',
+  rustle: 'paper_rustle',
+  room: 'ambient_room',
+  ambient_room: 'ambient_room',
   click: 'click',
   tap: 'click',
   button: 'click',
@@ -68,6 +107,9 @@ const SFX_KIND_TO_PRESET = {
 };
 
 const BGM_STYLE_TO_PRESET = {
+  ambient_room: 'ambient_room',
+  room: 'ambient_room',
+  ambient: 'ambient_room',
   warm: 'warm_pad',
   warm_pad: 'warm_pad',
   gentle: 'warm_pad',
@@ -225,6 +267,10 @@ export function synthesizePreset(preset, options = {}) {
   let durationSec = options.durationSec;
   if (!Number.isFinite(durationSec) || durationSec <= 0) {
     const defaultDurs = {
+      chalk_stroke: 0.32,
+      pencil_stroke: 0.28,
+      paper_rustle: 0.36,
+      ambient_room: 4.0,
       click: 0.08,
       tick: 0.06,
       pop: 0.18,
@@ -237,6 +283,13 @@ export function synthesizePreset(preset, options = {}) {
       slide: 0.38,
       launch: 0.26,
       detent: 0.09,
+      studio_impact: 0.30,
+      studio_slide: 0.42,
+      studio_servo: 0.50,
+      studio_launch: 0.28,
+      studio_spring: 0.40,
+      studio_detent: 0.075,
+      studio_riser: 0.65,
       warm_pad: 6.0,
       minimal_pulse: 4.0,
     };
@@ -411,6 +464,202 @@ export function synthesizePreset(preset, options = {}) {
       right[i] = (transient * 0.95 + body) * 0.98;
     }
     removeDcAndNormalize(left, right, 0.62, 4);
+  } else if (p === 'studio_impact') {
+    // Physical-modeling damped mechanical + elastomer impact: sub punch + modal elastomer modes + crisp dry contact burst
+    let subPh = 0, lp1 = 0, lp2 = 0, hp = 0;
+    const modes = [
+      { f: 142, a: 0.46, d: 24 },
+      { f: 268, a: 0.26, d: 38 },
+      { f: 495, a: 0.14, d: 62 },
+      { f: 910, a: 0.08, d: 110 },
+    ];
+    for (let i = 0; i < n; i++) {
+      const t = i / sr;
+      const fSub = 44 + 58 * Math.exp(-t * 36);
+      subPh += (2 * Math.PI * fSub) / sr;
+      const sub = Math.sin(subPh) * Math.exp(-t * 15) * 0.78;
+      let modal = 0;
+      for (const m of modes) modal += m.a * Math.sin(2 * Math.PI * m.f * t) * Math.exp(-t * m.d);
+      const raw = rand() * 2 - 1;
+      lp1 += 0.22 * (raw - lp1);
+      lp2 += 0.22 * (lp1 - lp2);
+      hp += 0.03 * (lp2 - hp);
+      const contact = (lp2 - hp) * Math.exp(-t * 115) * 0.85;
+      left[i] = sub + modal + contact;
+      right[i] = sub + modal * 0.96 + contact * 0.93;
+    }
+    removeDcAndNormalize(left, right, 0.76, 3);
+  } else if (p === 'studio_slide') {
+    // Dual-band machined brushed-aluminum linear rail slide with subtle bearing resonance
+    let lpA = 0, hpA = 0, lpB = 0, hpB = 0, ph1 = 0, ph2 = 0;
+    for (let i = 0; i < n; i++) {
+      const u = i / (n - 1);
+      const env = Math.sin(Math.PI * Math.pow(u, 0.72));
+      const raw = rand() * 2 - 1;
+      const cA = 0.06 + 0.09 * Math.sin(Math.PI * u);
+      const cB = 0.16 + 0.12 * Math.sin(Math.PI * u);
+      lpA += cA * (raw - lpA);
+      hpA += 0.018 * (lpA - hpA);
+      lpB += cB * (raw - lpB);
+      hpB += 0.055 * (lpB - hpB);
+      ph1 += (2 * Math.PI * (165 + 48 * u)) / sr;
+      ph2 += (2 * Math.PI * (412 + 95 * u)) / sr;
+      const grain = (lpA - hpA) * 0.95 + (lpB - hpB) * 0.45;
+      const rail = 0.14 * Math.sin(ph1) + 0.06 * Math.sin(ph2);
+      left[i] = (grain + rail) * env;
+      right[i] = (grain * 0.94 + rail) * env;
+    }
+    removeDcAndNormalize(left, right, 0.60, 14);
+  } else if (p === 'studio_servo') {
+    // Precision brushless DC micro-stepper glide (smooth harmonic sweep + quiet air whir)
+    let ph1 = 0, ph2 = 0, ph3 = 0, lp = 0, dc = 0;
+    for (let i = 0; i < n; i++) {
+      const u = i / (n - 1);
+      const env = Math.pow(Math.sin(Math.PI * u), 0.75);
+      const f = 148 + 68 * (0.5 - 0.5 * Math.cos(Math.PI * u));
+      ph1 += (2 * Math.PI * f) / sr;
+      ph2 += (2 * Math.PI * f * 2.003) / sr;
+      ph3 += (2 * Math.PI * f * 3.0) / sr;
+      const raw = rand() * 2 - 1;
+      lp += 0.07 * (raw - lp);
+      dc += 0.012 * (lp - dc);
+      const motor = 0.52 * Math.sin(ph1) + 0.18 * Math.sin(ph2) + 0.07 * Math.sin(ph3) + 0.36 * (lp - dc);
+      left[i] = motor * env;
+      right[i] = (motor * 0.97 + 0.04 * (lp - dc)) * env;
+    }
+    removeDcAndNormalize(left, right, 0.54, 18);
+  } else if (p === 'studio_launch') {
+    // Tight magnetic solenoid release + crisp linear rail air acceleration
+    let ph = 0, lp = 0, dc = 0;
+    for (let i = 0; i < n; i++) {
+      const t = i / sr;
+      const f = 82 + 165 * Math.exp(-t * 48);
+      ph += (2 * Math.PI * f) / sr;
+      const raw = rand() * 2 - 1;
+      lp += 0.24 * (raw - lp);
+      dc += 0.022 * (lp - dc);
+      const click = (raw - lp) * Math.exp(-t * 280) * 0.55;
+      const coil = Math.sin(ph) * Math.exp(-t * 24) * 0.80;
+      const rush = (lp - dc) * Math.min(1, t / 0.012) * Math.exp(-t * 15) * 0.72;
+      left[i] = click + coil + rush;
+      right[i] = (click * 0.92 + coil + rush * 0.95) * 0.98;
+    }
+    removeDcAndNormalize(left, right, 0.72, 4);
+  } else if (p === 'studio_spring') {
+    // Damped mechanical spring release (inharmonic steel coil modes + elastomer un-stick snap)
+    let lp = 0;
+    const modes = [
+      { f: 132, a: 0.55, d: 10 },
+      { f: 314, a: 0.28, d: 16 },
+      { f: 516, a: 0.14, d: 24 },
+      { f: 840, a: 0.07, d: 42 },
+    ];
+    for (let i = 0; i < n; i++) {
+      const t = i / sr;
+      const pitchGlide = 1 + 0.08 * Math.exp(-t * 20);
+      let body = 0;
+      for (const m of modes) body += m.a * Math.sin(2 * Math.PI * m.f * pitchGlide * t) * Math.exp(-t * m.d);
+      const raw = rand() * 2 - 1;
+      lp += 0.28 * (raw - lp);
+      const snap = (raw - lp) * Math.exp(-t * 140) * 0.55;
+      left[i] = body + snap;
+      right[i] = body * 0.97 + snap * 0.92;
+    }
+    removeDcAndNormalize(left, right, 0.66, 5);
+  } else if (p === 'studio_detent') {
+    // Precision machined optical/camera-lens dial click (ultra-dry, crisp, 0 pitch drop)
+    let lp = 0;
+    for (let i = 0; i < n; i++) {
+      const t = i / sr;
+      const raw = rand() * 2 - 1;
+      lp += 0.35 * (raw - lp);
+      const tick = (raw - lp) * Math.exp(-t * 320) * 0.80;
+      const res = (0.50 * Math.sin(2 * Math.PI * 1180 * t) + 0.24 * Math.sin(2 * Math.PI * 2420 * t)) * Math.exp(-t * 105);
+      left[i] = tick + res;
+      right[i] = tick * 0.96 + res;
+    }
+    removeDcAndNormalize(left, right, 0.60, 2);
+  } else if (p === 'studio_riser') {
+    // Restrained cinematic air swell peaking cleanly near end for smooth J-cut scene reveals
+    let lp = 0, dc = 0, ph1 = 0, ph2 = 0;
+    for (let i = 0; i < n; i++) {
+      const u = i / (n - 1);
+      const env = Math.pow(u, 2.2) * (u > 0.92 ? (1 - u) / 0.08 : 1);
+      const raw = rand() * 2 - 1;
+      const cut = 0.02 + 0.16 * u * u;
+      lp += cut * (raw - lp);
+      dc += 0.01 * (lp - dc);
+      ph1 += (2 * Math.PI * (110 + 55 * u)) / sr;
+      ph2 += (2 * Math.PI * (165 + 82.5 * u)) / sr;
+      const s = (lp - dc) * 0.95 + (0.20 * Math.sin(ph1) + 0.12 * Math.sin(ph2));
+      left[i] = s * env;
+      right[i] = s * 0.96 * env;
+    }
+    removeDcAndNormalize(left, right, 0.56, 12);
+  } else if (p === 'chalk_stroke') {
+    // Dry porous slate chalk friction burst (strictly non-tonal, subtle high-mid bandpassed grain)
+    let lp1 = 0, lp2 = 0, dc = 0;
+    for (let i = 0; i < n; i++) {
+      const t = i / sr;
+      const u = i / Math.max(1, n - 1);
+      // Organic hand-pressure envelope with slight chalk skip modulation
+      const pressure = Math.sin(Math.PI * u) * (0.72 + 0.28 * Math.sin(2 * Math.PI * (7.5 + 3.2 * u) * t));
+      const raw = rand() * 2 - 1;
+      // Bandpass ~1.2kHz - 5.2kHz via cascaded one-pole filters + micro grit impulses
+      lp1 += 0.34 * (raw - lp1);
+      lp2 += 0.10 * (lp1 - lp2);
+      const band = lp1 - lp2;
+      const grit = Math.abs(raw) > 0.94 ? (raw * 0.45) : 0;
+      const s = (band * 1.65 + grit * 0.35) * pressure;
+      dc += 0.004 * (s - dc);
+      left[i] = s - dc;
+      right[i] = (s - dc) * 0.96 + (rand() * 2 - 1) * 0.015 * pressure;
+    }
+    removeDcAndNormalize(left, right, 0.34, 14);
+  } else if (p === 'pencil_stroke') {
+    // Light paper-graphite fine-grain stroke (strictly non-tonal, softer & finer than chalk)
+    let lp1 = 0, lp2 = 0, dc = 0;
+    for (let i = 0; i < n; i++) {
+      const t = i / sr;
+      const u = i / Math.max(1, n - 1);
+      const pressure = Math.pow(Math.sin(Math.PI * u), 0.85) * (0.78 + 0.22 * Math.cos(2 * Math.PI * 11.0 * t));
+      const raw = rand() * 2 - 1;
+      lp1 += 0.48 * (raw - lp1);
+      lp2 += 0.18 * (lp1 - lp2);
+      const fine = (lp1 - lp2) * 1.9;
+      const s = fine * pressure;
+      dc += 0.005 * (s - dc);
+      left[i] = s - dc;
+      right[i] = (s - dc) * 0.95;
+    }
+    removeDcAndNormalize(left, right, 0.28, 12);
+  } else if (p === 'paper_rustle') {
+    // Soft broadband paper/sheet slide (non-tonal)
+    let lp1 = 0, lp2 = 0;
+    for (let i = 0; i < n; i++) {
+      const u = i / Math.max(1, n - 1);
+      const env = Math.sin(Math.PI * u) * (0.65 + 0.35 * Math.sin(Math.PI * 3 * u));
+      const raw = rand() * 2 - 1;
+      lp1 += 0.24 * (raw - lp1);
+      lp2 += 0.05 * (lp1 - lp2);
+      const s = (lp1 - lp2) * env;
+      left[i] = s;
+      right[i] = s * 0.92;
+    }
+    removeDcAndNormalize(left, right, 0.30, 18);
+  } else if (p === 'ambient_room') {
+    // Subtle pink-tinted quiet acoustic air/room bed (non-tonal)
+    let b0 = 0, b1 = 0, b2 = 0;
+    for (let i = 0; i < n; i++) {
+      const white = rand() * 2 - 1;
+      b0 = 0.997 * b0 + white * 0.029;
+      b1 = 0.985 * b1 + white * 0.032;
+      b2 = 0.950 * b2 + white * 0.048;
+      const pink = b0 + b1 + b2 + white * 0.015;
+      left[i] = pink;
+      right[i] = pink * 0.96 + (rand() * 2 - 1) * 0.005;
+    }
+    removeDcAndNormalize(left, right, 0.12, 40);
   } else if (p === 'warm_pad') {
     // Gentle evolving Cmaj7 -> Am7 -> Fmaj7 -> G6 pad
     const chords = [
@@ -818,6 +1067,112 @@ export function resolvePresetForBgm(bgm) {
 // ============================================================================
 // Phase 1 Entry Point: resolveAudioManifest
 // ============================================================================
+// ============================================================================
+// Pure-Node Deterministic Acoustic Word Aligner (Phase-1 Frozen Word Timestamps)
+// Never pollutes rigPlan.events (avoids V1-Temporal flicker-exemption blindspot).
+// ============================================================================
+function tokenizeNarrationWords(text) {
+  const clean = String(text ?? '').trim();
+  if (!clean) return [];
+  const rawTokens = clean.match(/[\u4e00-\u9fff]+|[A-Za-z0-9]+(?:['’.-][A-Za-z0-9]+)*|[.,;:!?—–]/g) ?? [];
+  const tokens = [];
+  for (const tok of rawTokens) {
+    if (/^[.,;:!?—–]$/.test(tok)) {
+      if (tokens.length > 0) {
+        tokens[tokens.length - 1].text += tok;
+        tokens[tokens.length - 1].pauseWeight += /[.!?]/.test(tok) ? 2.4 : 1.3;
+      }
+      continue;
+    }
+    if (/^[\u4e00-\u9fff]+$/.test(tok)) {
+      for (const ch of tok) {
+        tokens.push({ text: ch, weight: 1.4, pauseWeight: 0 });
+      }
+    } else {
+      const sylEst = Math.max(1, (tok.toLowerCase().match(/[aeiouy]+/g) || []).length);
+      const lenBoost = Math.max(0.7, Math.min(3.2, tok.length * 0.24 + sylEst * 0.45));
+      tokens.push({ text: tok, weight: lenBoost, pauseWeight: 0 });
+    }
+  }
+  return tokens;
+}
+
+export function alignNarrationWords(wavBuf, text, fps, masterIn = 0) {
+  const tokens = tokenizeNarrationWords(text);
+  if (tokens.length === 0) return [];
+  const pcm = decodeWavPcm16(wavBuf);
+  const sr = pcm.sampleRate;
+  const totalSamples = pcm.frames;
+  if (totalSamples <= 0) return [];
+
+  // 10ms RMS energy profile to isolate real speech span [sStart, sEnd]
+  const hop = Math.max(1, Math.round(sr * 0.010));
+  const bins = Math.max(1, Math.ceil(totalSamples / hop));
+  const rms = new Float64Array(bins);
+  let maxRms = 0;
+  for (let b = 0; b < bins; b++) {
+    const a = b * hop;
+    const z = Math.min(totalSamples, a + hop);
+    let sq = 0;
+    for (let i = a; i < z; i++) {
+      const m = 0.5 * (pcm.left[i] + pcm.right[i]);
+      sq += m * m;
+    }
+    const r = Math.sqrt(sq / Math.max(1, z - a));
+    rms[b] = r;
+    if (r > maxRms) maxRms = r;
+  }
+  const thresh = Math.max(1e-4, maxRms * 0.055);
+  let bStart = 0;
+  while (bStart < bins - 1 && rms[bStart] < thresh) bStart++;
+  let bEnd = bins - 1;
+  while (bEnd > bStart && rms[bEnd] < thresh) bEnd--;
+
+  // Cumulative acoustic energy curve over active speech window for natural cadence alignment
+  const cumEnergy = new Float64Array(bEnd - bStart + 2);
+  for (let b = bStart; b <= bEnd; b++) {
+    cumEnergy[b - bStart + 1] = cumEnergy[b - bStart] + Math.max(thresh * 0.25, rms[b]);
+  }
+  const totalEnergy = cumEnergy[cumEnergy.length - 1] || 1;
+  const totalWeight = tokens.reduce((acc, t) => acc + t.weight + t.pauseWeight, 0) || 1;
+
+  const energyFractionToSample = (frac) => {
+    const target = Math.max(0, Math.min(1, frac)) * totalEnergy;
+    let lo = 0;
+    let hi = cumEnergy.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cumEnergy[mid] < target) lo = mid + 1;
+      else hi = mid;
+    }
+    return Math.min(totalSamples, (bStart + lo) * hop);
+  };
+
+  const words = [];
+  let accW = 0;
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const tok = tokens[idx];
+    const f0 = accW / totalWeight;
+    const f1 = (accW + tok.weight) / totalWeight;
+    accW += tok.weight + tok.pauseWeight;
+    const s0 = energyFractionToSample(f0);
+    const s1 = Math.max(s0 + Math.round(sr / fps), energyFractionToSample(f1));
+    const startSec = +(s0 / sr).toFixed(4);
+    const endSec = +(Math.min(totalSamples, s1) / sr).toFixed(4);
+    const startFrame = masterIn + Math.floor((s0 / sr) * fps);
+    const endFrame = Math.max(startFrame + 1, masterIn + Math.ceil((Math.min(totalSamples, s1) / sr) * fps));
+    words.push({
+      index: idx,
+      text: tok.text,
+      startFrame,
+      endFrame,
+      startSec,
+      endSec,
+    });
+  }
+  return words;
+}
+
 export function resolveAudioManifest(brief, storyboard, options = {}) {
     const {
       assetsRootDir = null,
@@ -825,6 +1180,7 @@ export function resolveAudioManifest(brief, storyboard, options = {}) {
       ttsMode = null, // null = auto (kokoro_onnx if installed -> macos_say on darwin -> mock_speech_tone), or explicit 'kokoro_onnx' | 'macos_say' | 'mock_speech_tone'
       kokoroPython = null,
       kokoroModelDir = null,
+      foleyDir = process.env.C2V_FOLEY_DIR || null,
     } = options;
 
   const { fps, frame_count: frames } = brief.delivery;
@@ -989,6 +1345,11 @@ export function resolveAudioManifest(brief, storyboard, options = {}) {
     const onsetMasterFrame = Math.min(lastSoundingFrame, masterIn + entry.onsetFrame);
     prevNarrationEnd = masterOut;
 
+    const words =
+      typeof providers.wordAligner === 'function'
+        ? providers.wordAligner(synthRes.wav, nar.text, fps, masterIn)
+        : alignNarrationWords(synthRes.wav, nar.text, fps, masterIn);
+
     narrationSchedule.push({
       id: nar.id,
       beatId: beat.id,
@@ -999,6 +1360,7 @@ export function resolveAudioManifest(brief, storyboard, options = {}) {
       masterOut,
       onsetFrame: onsetMasterFrame,
       endFrame: lastSoundingFrame, // strictly < frames so bindAudioEvents satisfies compileRig at < frames
+      words,
     });
   }
 
@@ -1051,10 +1413,29 @@ export function resolveAudioManifest(brief, storyboard, options = {}) {
       }
     } else {
       const preset = resolvePresetForCue(cue);
-      sfxRes = {
-        wav: synthesizePreset(preset, { seed: `${brief.task_id || 'clip'}:${cue.id}:${preset}` }),
-        provenance: { provider: 'synth', version: AUDIO_ASSET_VERSION, preset, kind: cue.kind },
-      };
+      const localPackFile = foleyDir
+        ? [`${preset}.wav`, `${preset.replace(/^studio_/, '')}.wav`]
+            .map(name => join(foleyDir, name))
+            .find(p => existsSync(p))
+        : null;
+      if (localPackFile) {
+        const tmp = mkdtempSync(join(tmpdir(), 'c2v-foley-pack-'));
+        try {
+          const canonicalOut = join(tmp, 'canonical.wav');
+          transcodeToCanonicalWav(localPackFile, canonicalOut);
+          sfxRes = {
+            wav: readFileSync(canonicalOut),
+            provenance: { provider: 'foley_pack', version: AUDIO_ASSET_VERSION, preset, file: localPackFile, kind: cue.kind },
+          };
+        } finally {
+          rmSync(tmp, { recursive: true, force: true });
+        }
+      } else {
+        sfxRes = {
+          wav: synthesizePreset(preset, { seed: `${brief.task_id || 'clip'}:${cue.id}:${preset}` }),
+          provenance: { provider: 'synth', version: AUDIO_ASSET_VERSION, preset, kind: cue.kind },
+        };
+      }
     }
     registerCanonicalAsset(assetId, sfxRes.wav, sfxRes.provenance);
   }

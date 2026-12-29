@@ -5,6 +5,11 @@
 const ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}(?:\.[A-Za-z][A-Za-z0-9_-]{0,63})?$/;
 const TRACE_ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const TIME_EXPR_RE = /^([A-Za-z][A-Za-z0-9_-]{0,63}(?:\.[A-Za-z][A-Za-z0-9_-]{0,63})?)(?:\+(\d+))?$/;
+const SIGNED_TIME_EXPR_RE = /^([A-Za-z][A-Za-z0-9_-]{0,63}(?:\.[A-Za-z][A-Za-z0-9_-]{0,63})?)(?:([+-])(\d+))?$/;
+const SAFE_GLB_PATH_RE = /^[A-Za-z0-9_./-]+\.glb$/i;
+const EDITORIAL_TRANSITIONS = new Set(['cut', 'fade', 'dip_black']);
+const EDITORIAL_AUDIO_MODES = new Set(['inherit', 'mute_world_sfx']);
+const CAMERA_CLOCKS = new Set(['world', 'edit']);
 const STD_ANCHORS = {
   topLeft: [0, 0, 0.5], top: [0.5, 0, 0.5], topRight: [1, 0, 0.5],
   left: [0, 0.5, 0.5], center: [0.5, 0.5, 0.5], right: [1, 0.5, 0.5],
@@ -619,6 +624,259 @@ function freezeEntityFrame(spec, pose, state, visible, managedSet, layer = null)
   });
 }
 
+function parseSignedTimeExpr(expr, events, frames, ownerDesc) {
+  if (Number.isInteger(expr)) {
+    if (expr < 0 || expr >= frames) {
+      throw rigError('C2V_EDITORIAL_RANGE', `Out-of-range world frame (${expr}) on ${ownerDesc} [0, ${frames})`);
+    }
+    return { frame: expr, event: null, offset: 0 };
+  }
+  if (typeof expr === 'string') {
+    const m = expr.match(SIGNED_TIME_EXPR_RE);
+    if (!m || !events.has(m[1])) {
+      throw rigError('C2V_EDITORIAL_SCHEMA', `Unknown event or invalid signed time expression "${expr}" on ${ownerDesc}`);
+    }
+    const sign = m[2] === '-' ? -1 : 1;
+    const offset = m[3] !== undefined ? sign * Number(m[3]) : 0;
+    return { frame: null, event: m[1], offset };
+  }
+  throw rigError('C2V_EDITORIAL_SCHEMA', `Invalid worldMap.start on ${ownerDesc}: ${expr}`);
+}
+
+function resolveSignedTimeExpr(parsed, worldEvents, worldFrames, ownerDesc) {
+  let val;
+  if (parsed.frame !== null) {
+    val = parsed.frame;
+  } else {
+    const base = worldEvents[parsed.event];
+    if (!Number.isInteger(base)) {
+      throw rigError('C2V_EDITORIAL_SCHEMA', `Unresolved event "${parsed.event}" in ${ownerDesc}`);
+    }
+    val = base + parsed.offset;
+  }
+  if (!Number.isFinite(val) || val < 0 || val > worldFrames - 1) {
+    throw rigError('C2V_EDITORIAL_RANGE', `Resolved worldMap.start=${val} outside [0, ${worldFrames - 1}] on ${ownerDesc}`);
+  }
+  return val;
+}
+
+function lerpAngleDeg(a0, a1, alpha) {
+  const diff = a1 - a0;
+  if (Math.abs(diff) <= 180) return a0 + diff * alpha;
+  const wrapped = ((((diff + 180) % 360) + 360) % 360) - 180;
+  return a0 + wrapped * alpha;
+}
+
+function angleDeltaDeg(a0, a1) {
+  const diff = a1 - a0;
+  if (Math.abs(diff) <= 180) return diff;
+  return ((((diff + 180) % 360) + 360) % 360) - 180;
+}
+
+function computeEntityMotionDelta(prevEnt, curEnt, maxJumpPx = 180) {
+  if (!prevEnt || !curEnt || prevEnt.visible === false || curEnt.visible === false) {
+    return Object.freeze({ dx: 0, dy: 0, dz: 0, drotX: 0, drotY: 0, drotZ: 0 });
+  }
+  const pc = prevEnt.anchors?.center;
+  const cc = curEnt.anchors?.center;
+  const dx = (cc?.x ?? curEnt.x) - (pc?.x ?? prevEnt.x);
+  const dy = (cc?.y ?? curEnt.y) - (pc?.y ?? prevEnt.y);
+  const dz = (cc?.z ?? (curEnt.z ?? 0)) - (pc?.z ?? (prevEnt.z ?? 0));
+  if (Math.hypot(dx, dy, dz) > maxJumpPx) {
+    return Object.freeze({ dx: 0, dy: 0, dz: 0, drotX: 0, drotY: 0, drotZ: 0 });
+  }
+  const clean = v => (Math.abs(v) < EPS ? 0 : v);
+  return Object.freeze({
+    dx: clean(dx),
+    dy: clean(dy),
+    dz: clean(dz),
+    drotX: clean(angleDeltaDeg(prevEnt.rotX ?? 0, curEnt.rotX ?? 0)),
+    drotY: clean(angleDeltaDeg(prevEnt.rotY ?? 0, curEnt.rotY ?? 0)),
+    drotZ: clean(angleDeltaDeg(prevEnt.rotation ?? 0, curEnt.rotation ?? 0)),
+  });
+}
+
+function interpolateCameraSnapshots(c0, c1, alpha) {
+  if (!c0 && !c1) return null;
+  if (!c0) return c1;
+  if (!c1 || alpha < 1e-6) return c0;
+  if (alpha > 1 - 1e-6) return c1;
+  const lerp = (a, b) => a + (b - a) * alpha;
+  return Object.freeze({
+    position: Object.freeze({
+      x: lerp(c0.position.x, c1.position.x),
+      y: lerp(c0.position.y, c1.position.y),
+      z: lerp(c0.position.z, c1.position.z),
+    }),
+    target: Object.freeze({
+      x: lerp(c0.target.x, c1.target.x),
+      y: lerp(c0.target.y, c1.target.y),
+      z: lerp(c0.target.z, c1.target.z),
+    }),
+    fov: lerp(c0.fov, c1.fov),
+    keepInFrame: c0.keepInFrame,
+    ...(c0.safeZones ? { safeZones: c0.safeZones } : {}),
+    ...(c0.checkOcclusion ? { checkOcclusion: c0.checkOcclusion } : {}),
+  });
+}
+
+// Pure stateless post-interpolator on a compiled integer world table (never re-runs stateful simulation!).
+// Automatically guards against visibility pops and handoff/teleport jumps so slow-motion & velocity blur never smear.
+export function sampleRigContinuous(tableOrSample, tWorld, opts = {}) {
+  const isFn = typeof tableOrSample === 'function';
+  const worldFrames = isFn
+    ? (tableOrSample.worldFrames ?? tableOrSample.frames)
+    : (Array.isArray(tableOrSample) ? tableOrSample.length : 0);
+  if (!Number.isInteger(worldFrames) || worldFrames < 1) {
+    throw rigError('C2V_RIG_RANGE', 'sampleRigContinuous requires a non-empty compiled table or sample function');
+  }
+  const getFrame = isFn
+    ? (typeof tableOrSample.worldSample === 'function' ? tableOrSample.worldSample : tableOrSample)
+    : (idx => tableOrSample[idx]);
+  const maxJumpPx = Number.isFinite(opts.maxJumpPx) ? opts.maxJumpPx : 180;
+  const entSpecs = opts._entities ?? null;
+  const clamped = Math.max(0, Math.min(worldFrames - 1, Number.isFinite(tWorld) ? tWorld : 0));
+  const f0 = Math.floor(clamped);
+  const f1 = Math.min(worldFrames - 1, f0 + 1);
+  const alpha = clamped - f0;
+  const s0 = getFrame(f0);
+  if (alpha < 1e-6 || f0 === f1) return s0;
+  const s1 = getFrame(f1);
+  const lerp = (a, b) => a + (b - a) * alpha;
+  const cleanZero = v => (Math.abs(v) < EPS ? 0 : v);
+
+  const entitiesOut = Object.create(null);
+  for (const eid of Object.keys(s0.entities ?? {})) {
+    const e0 = s0.entities[eid];
+    const e1 = s1.entities?.[eid];
+    if (!e1 || e0.visible !== e1.visible) {
+      entitiesOut[eid] = e0;
+      continue;
+    }
+    const c0 = e0.anchors?.center;
+    const c1 = e1.anchors?.center;
+    const jumpDist = Math.hypot(
+      (c1?.x ?? e1.x) - (c0?.x ?? e0.x),
+      (c1?.y ?? e1.y) - (c0?.y ?? e0.y),
+      (c1?.z ?? (e1.z ?? 0)) - (c0?.z ?? (e0.z ?? 0))
+    );
+    if (jumpDist > maxJumpPx) {
+      entitiesOut[eid] = e0;
+      continue;
+    }
+    const pose = {
+      x: lerp(e0.x, e1.x),
+      y: lerp(e0.y, e1.y),
+      z: lerp(e0.z ?? 0, e1.z ?? 0),
+      w: lerp(e0.w, e1.w),
+      h: lerp(e0.h, e1.h),
+      d: lerp(e0.d ?? 0, e1.d ?? 0),
+      rotation: lerpAngleDeg(e0.rotation ?? 0, e1.rotation ?? 0, alpha),
+      rotX: lerpAngleDeg(e0.rotX ?? 0, e1.rotX ?? 0, alpha),
+      rotY: lerpAngleDeg(e0.rotY ?? 0, e1.rotY ?? 0, alpha),
+    };
+    let anchors;
+    const eSpec = entSpecs?.get?.(eid);
+    if (eSpec) {
+      const aObj = Object.create(null);
+      for (const name of Object.keys(STD_ANCHORS)) aObj[name] = Object.freeze(worldAnchor(eSpec, pose, name));
+      for (const name of Object.keys(eSpec.anchors ?? {})) aObj[name] = Object.freeze(worldAnchor(eSpec, pose, name));
+      anchors = Object.freeze(aObj);
+    } else {
+      const aObj = Object.create(null);
+      for (const [ak, p0] of Object.entries(e0.anchors ?? {})) {
+        const p1 = e1.anchors?.[ak] ?? p0;
+        aObj[ak] = Object.freeze({
+          x: lerp(p0.x, p1.x),
+          y: lerp(p0.y, p1.y),
+          z: lerp(p0.z ?? 0, p1.z ?? 0),
+        });
+      }
+      anchors = Object.freeze(aObj);
+    }
+    const vx = cleanZero((c1?.x ?? e1.x) - (c0?.x ?? e0.x));
+    const vy = cleanZero((c1?.y ?? e1.y) - (c0?.y ?? e0.y));
+    const vz = cleanZero((c1?.z ?? (e1.z ?? 0)) - (c0?.z ?? (e0.z ?? 0)));
+    entitiesOut[eid] = Object.freeze({
+      ...e0,
+      ...pose,
+      scaleX: lerp(e0.scaleX ?? 1, e1.scaleX ?? 1),
+      scaleY: lerp(e0.scaleY ?? 1, e1.scaleY ?? 1),
+      scaleZ: lerp(e0.scaleZ ?? 1, e1.scaleZ ?? 1),
+      anchors,
+      vx,
+      vy,
+      vz,
+      speed: cleanZero(Math.hypot(vx, vy, vz)),
+    });
+  }
+
+  const limbsOut = Object.create(null);
+  for (const lid of Object.keys(s0.limbs ?? {})) {
+    const l0 = s0.limbs[lid];
+    const l1 = s1.limbs?.[lid];
+    if (!l0?.visible || !l1?.visible || !l0.root || !l1.root) {
+      limbsOut[lid] = l0;
+      continue;
+    }
+    const lerpPt = (a, b) => Object.freeze({
+      x: lerp(a.x, b.x),
+      y: lerp(a.y, b.y),
+      z: lerp(a.z ?? 0, b.z ?? 0),
+    });
+    limbsOut[lid] = Object.freeze({
+      ...l0,
+      root: lerpPt(l0.root, l1.root),
+      joint: lerpPt(l0.joint, l1.joint),
+      end: lerpPt(l0.end, l1.end),
+    });
+  }
+
+  return Object.freeze({
+    ...s0,
+    frame: clamped,
+    entities: Object.freeze(entitiesOut),
+    limbs: Object.freeze(limbsOut),
+    camera: interpolateCameraSnapshots(s0.camera, s1.camera, alpha),
+  });
+}
+
+// Project a world-clock event frame onto all observing edit-clock occurrences across Editorial Shot Graph.
+export function projectWorldEventToEdit(editorialMeta, worldFrame) {
+  if (!editorialMeta || !Array.isArray(editorialMeta.shots) || !Number.isFinite(worldFrame)) return [];
+  const hits = [];
+  for (const s of editorialMeta.shots) {
+    const [e0, e1] = s.editRange;
+    const dur = e1 - e0;
+    if (s.speed > 0) {
+      const wMax = s.worldStart + dur * s.speed;
+      if (worldFrame >= s.worldStart - 1e-6 && worldFrame < wMax - 1e-6) {
+        const localE = Math.round((worldFrame - s.worldStart) / s.speed);
+        const editFrame = Math.max(e0, Math.min(e1 - 1, e0 + localE));
+        hits.push(Object.freeze({
+          shotId: s.id,
+          editFrame,
+          worldFrame,
+          speed: s.speed,
+          audioMode: s.audioMode ?? 'inherit',
+          hudOnly: Boolean(s.hudOnly),
+        }));
+      }
+    } else if (Math.abs(worldFrame - s.worldStart) < 0.5) {
+      hits.push(Object.freeze({
+        shotId: s.id,
+        editFrame: e0,
+        worldFrame,
+        speed: 0,
+        audioMode: s.audioMode ?? 'inherit',
+        hudOnly: Boolean(s.hudOnly),
+      }));
+    }
+  }
+  hits.sort((a, b) => a.editFrame - b.editFrame);
+  return hits;
+}
+
 function createDiagCollector() {
   const map = new Map();
   const add = (key, err, frame = null, severity = 0) => {
@@ -657,10 +915,61 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
     diag.add(key, err, frame, severity);
   };
   if (!spec || typeof spec !== 'object') throw rigError('C2V_RIG_SCHEMA', 'Rig spec must be an object');
-  const frames = spec.frames;
+  const editFrames = spec.frames;
   const fps = spec.fps ?? 30;
-  if (!Number.isSafeInteger(frames) || frames < 1 || frames > 14400) throw rigError('C2V_RIG_SCHEMA', 'Invalid frames');
+  if (!Number.isSafeInteger(editFrames) || editFrames < 1 || editFrames > 14400) throw rigError('C2V_RIG_SCHEMA', 'Invalid frames');
   if (!Number.isFinite(fps) || fps <= 0) throw rigError('C2V_RIG_SCHEMA', 'Invalid fps');
+
+  const hasEditorial = spec.editorial !== undefined && spec.editorial !== null;
+  if (hasEditorial && (typeof spec.editorial !== 'object' || Array.isArray(spec.editorial))) {
+    throw rigError('C2V_EDITORIAL_SCHEMA', 'spec.editorial must be an object');
+  }
+  const frames = hasEditorial && spec.editorial.worldFrames !== undefined
+    ? spec.editorial.worldFrames
+    : editFrames;
+  if (!Number.isSafeInteger(frames) || frames < 1 || frames > 14400) {
+    throw rigError('C2V_EDITORIAL_SCHEMA', `Invalid editorial.worldFrames: ${frames}`);
+  }
+
+  // Optional preloaded 3D GLB asset declarations (validated & passed read-only to trusted RigThreeStage)
+  const assetSpecs = [];
+  if (spec.assets !== undefined && spec.assets !== null) {
+    if (!Array.isArray(spec.assets)) {
+      throw rigError('C2V_RIG_SCHEMA', 'spec.assets must be an array of { id, path, normalizeHeight?, sockets? }');
+    }
+    const seenAssets = new Set();
+    for (let i = 0; i < spec.assets.length; i++) {
+      const a = spec.assets[i];
+      if (!a || typeof a !== 'object' || !ID_RE.test(a.id ?? '') || seenAssets.has(a.id)) {
+        throw rigError('C2V_RIG_SCHEMA', `Invalid or duplicate spec.assets[${i}].id: ${a?.id}`);
+      }
+      if (typeof a.path !== 'string' || !SAFE_GLB_PATH_RE.test(a.path) || a.path.startsWith('/') || a.path.includes('..')) {
+        throw rigError('C2V_RIG_SCHEMA', `Invalid GLB asset path on "${a.id}": expected safe relative .glb path`);
+      }
+      if (a.normalizeHeight !== undefined && (!Number.isFinite(a.normalizeHeight) || a.normalizeHeight <= 0)) {
+        throw rigError('C2V_RIG_SCHEMA', `Invalid normalizeHeight on asset "${a.id}"`);
+      }
+      const sockets = {};
+      if (a.sockets !== undefined) {
+        if (!a.sockets || typeof a.sockets !== 'object' || Array.isArray(a.sockets)) {
+          throw rigError('C2V_RIG_SCHEMA', `Invalid sockets map on asset "${a.id}"`);
+        }
+        for (const [sk, sv] of Object.entries(a.sockets)) {
+          if (!ID_RE.test(sk) || !Array.isArray(sv) || sv.length !== 3 || !sv.every(Number.isFinite)) {
+            throw rigError('C2V_RIG_SCHEMA', `Invalid socket "${sk}" on asset "${a.id}": expected [x, y, z]`);
+          }
+          sockets[sk] = Object.freeze([...sv]);
+        }
+      }
+      seenAssets.add(a.id);
+      assetSpecs.push(Object.freeze({
+        id: a.id,
+        path: a.path,
+        ...(a.normalizeHeight !== undefined ? { normalizeHeight: a.normalizeHeight } : {}),
+        ...(Object.keys(sockets).length ? { sockets: Object.freeze(sockets) } : {}),
+      }));
+    }
+  }
 
   // Optional top-level L1->L2 traceability metadata: unmanaged events (does not alter solver physics/math)
   if (spec.unmanaged !== undefined) {
@@ -720,8 +1029,11 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
     validateRealizes(ev.realizes, `event ${ev.id}`);
     const kinds = ['at', 'on_contact', 'on_release', 'after'].filter(k => ev[k] !== undefined);
     if (kinds.length !== 1) throw rigError('C2V_RIG_SCHEMA', `Event ${ev.id} must define exactly one of at, on_contact, on_release, after`);
-    if (ev.at !== undefined && (!Number.isInteger(ev.at) || ev.at < 0 || ev.at >= frames)) {
-      throw rigError('C2V_RIG_SCHEMA', `Event ${ev.id} frame outside [0, ${frames})`);
+    if (ev.at !== undefined) {
+      const maxAt = ev.id.startsWith('aud_') ? Math.max(frames, editFrames) : frames;
+      if (!Number.isInteger(ev.at) || ev.at < 0 || ev.at >= maxAt) {
+        throw rigError('C2V_RIG_SCHEMA', `Event ${ev.id} frame outside [0, ${maxAt})`);
+      }
     }
     if (ev.on_contact) {
       parseRef(ev.on_contact.a, entities);
@@ -845,6 +1157,11 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
       if (!Number.isFinite(rel.gain) || rel.gain === 0) throw rigError('C2V_RIG_SCHEMA', `Invalid gain in couple ${rel.id}`);
       if (rel.refFrame !== undefined) {
         parseTimeExpr(rel.refFrame, events, frames, `couple ${rel.id}.refFrame`, false);
+      }
+      if (rel.blendFrames !== undefined) {
+        if (!Number.isInteger(rel.blendFrames) || rel.blendFrames < 1) {
+          throw rigError('C2V_RIG_SCHEMA', `Invalid blendFrames (${rel.blendFrames}) in couple ${rel.id}: expected integer >= 1`);
+        }
       }
       rel._target = t; rel._source = s; rel._targetEntity = t.entity;
       rel._deps = [s.entity];
@@ -1004,67 +1321,115 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
     return { ...sc, _idx: idx };
   });
 
-  // Optional declarative first-class 3D camera (rig-3D coordinates, 100% optional & backward-compatible)
-  let cameraSpec = null;
-  if (spec.camera !== undefined && spec.camera !== null) {
-    if (typeof spec.camera !== 'object' || Array.isArray(spec.camera)) {
-      throw rigError('C2V_RIG_SCHEMA', 'spec.camera must be an object');
+  // Optional declarative first-class 3D camera & named Editorial camera pool (100% optional & backward-compatible)
+  const parseCameraObject = (cam, labelPrefix) => {
+    if (!cam || typeof cam !== 'object' || Array.isArray(cam)) {
+      throw rigError('C2V_RIG_SCHEMA', `${labelPrefix} must be an object`);
     }
-    const cam = spec.camera;
     const fov = cam.fov ?? 38;
     if (!Number.isFinite(fov) || fov <= 5 || fov >= 150) {
-      throw rigError('C2V_RIG_SCHEMA', `Invalid camera.fov: ${fov} (expected in (5, 150))`);
+      throw rigError('C2V_RIG_SCHEMA', `Invalid ${labelPrefix}.fov: ${fov} (expected in (5, 150))`);
     }
     const parseVec3 = (arr, fallback, label) => {
       if (arr === undefined) return [...fallback];
       if (!Array.isArray(arr) || arr.length !== 3 || !arr.every(Number.isFinite)) {
-        throw rigError('C2V_RIG_SCHEMA', `Invalid camera.${label}: expected [x, y, z]`);
+        throw rigError('C2V_RIG_SCHEMA', `Invalid ${labelPrefix}.${label}: expected [x, y, z]`);
       }
       return [...arr];
     };
-    const position = parseVec3(cam.position, [960, 540, 1600], 'position');
-    const target = parseVec3(cam.target, [960, 540, 0], 'target');
+    const stageW = Number.isFinite(spec.width) && spec.width > 0 ? spec.width : 1920;
+    const stageH = Number.isFinite(spec.height) && spec.height > 0 ? spec.height : 1080;
+    const position = parseVec3(cam.position, [stageW / 2, stageH / 2, 1600], 'position');
+    const target = parseVec3(cam.target, [stageW / 2, stageH / 2, 0], 'target');
     const keepInFrame = [];
     if (cam.keepInFrame !== undefined) {
       if (!Array.isArray(cam.keepInFrame)) {
-        throw rigError('C2V_RIG_SCHEMA', 'camera.keepInFrame must be an array of entity IDs');
+        throw rigError('C2V_RIG_SCHEMA', `${labelPrefix}.keepInFrame must be an array of entity IDs`);
       }
       for (const eid of cam.keepInFrame) {
         if (typeof eid !== 'string' || (!entities.has(eid) && !reachByLimb.has(eid))) {
-          throw rigError('C2V_RIG_SCHEMA', `Unknown entity or limb "${eid}" in camera.keepInFrame`);
+          throw rigError('C2V_RIG_SCHEMA', `Unknown entity or limb "${eid}" in ${labelPrefix}.keepInFrame`);
         }
         keepInFrame.push(eid);
+      }
+    }
+    const checkOcclusion = [];
+    if (cam.checkOcclusion !== undefined) {
+      if (!Array.isArray(cam.checkOcclusion)) {
+        throw rigError('C2V_RIG_SCHEMA', `${labelPrefix}.checkOcclusion must be an array of entity IDs`);
+      }
+      for (const eid of cam.checkOcclusion) {
+        if (typeof eid !== 'string' || (!entities.has(eid) && !reachByLimb.has(eid))) {
+          throw rigError('C2V_RIG_SCHEMA', `Unknown entity or limb "${eid}" in ${labelPrefix}.checkOcclusion`);
+        }
+        checkOcclusion.push(eid);
+      }
+    }
+    const safeZones = [];
+    if (cam.safeZones !== undefined) {
+      if (!Array.isArray(cam.safeZones)) {
+        throw rigError('C2V_RIG_SCHEMA', `${labelPrefix}.safeZones must be an array`);
+      }
+      const szIds = new Set();
+      for (let i = 0; i < cam.safeZones.length; i++) {
+        const z = cam.safeZones[i];
+        if (!z || typeof z !== 'object' || !ID_RE.test(z.id ?? '') || szIds.has(z.id)) {
+          throw rigError('C2V_RIG_SCHEMA', `Invalid or duplicate ${labelPrefix}.safeZones[${i}].id: ${z?.id}`);
+        }
+        szIds.add(z.id);
+        if (![z.x, z.y, z.w, z.h].every(Number.isFinite) || z.w <= 0 || z.h <= 0) {
+          throw rigError('C2V_RIG_SCHEMA', `Invalid bounds on ${labelPrefix}.safeZones "${z.id}": expected finite x, y, w>0, h>0`);
+        }
+        validateWhen(z.when, events, Math.max(frames, editFrames), `${labelPrefix}.safeZone ${z.id}`);
+        const excludeEntities = [];
+        if (z.excludeEntities !== undefined) {
+          if (!Array.isArray(z.excludeEntities)) {
+            throw rigError('C2V_RIG_SCHEMA', `${labelPrefix}.safeZones "${z.id}".excludeEntities must be an array`);
+          }
+          for (const ex of z.excludeEntities) {
+            if (typeof ex !== 'string' || (!entities.has(ex) && !reachByLimb.has(ex))) {
+              throw rigError('C2V_RIG_SCHEMA', `Unknown entity or limb "${ex}" in ${labelPrefix}.safeZones "${z.id}".excludeEntities`);
+            }
+            excludeEntities.push(ex);
+          }
+        }
+        safeZones.push({ id: z.id, x: z.x, y: z.y, w: z.w, h: z.h, when: z.when ?? null, excludeEntities });
       }
     }
     const camDrivers = [];
     const camDrvIds = new Set();
     for (const d of cam.drivers ?? []) {
       if (!d || !ID_RE.test(d.id ?? '') || camDrvIds.has(d.id)) {
-        throw rigError('C2V_RIG_SCHEMA', `Invalid or duplicate camera driver: ${d?.id}`);
+        throw rigError('C2V_RIG_SCHEMA', `Invalid or duplicate ${labelPrefix} driver: ${d?.id}`);
       }
       camDrvIds.add(d.id);
       if (!CAM_PROPS.has(d.target)) {
-        throw rigError('C2V_RIG_SCHEMA', `Invalid camera driver target "${d.target}" on ${d.id}`);
+        throw rigError('C2V_RIG_SCHEMA', `Invalid ${labelPrefix} driver target "${d.target}" on ${d.id}`);
       }
-      validateWhen(d.when, events, frames, `camera.driver ${d.id}`);
+      const clock = d.clock ?? 'world';
+      if (!CAMERA_CLOCKS.has(clock)) {
+        throw rigError('C2V_RIG_SCHEMA', `Invalid ${labelPrefix} driver clock "${clock}" on ${d.id}: expected "world" or "edit"`);
+      }
+      const drvBoundFrames = clock === 'edit' ? editFrames : frames;
+      validateWhen(d.when, events, drvBoundFrames, `${labelPrefix}.driver ${d.id}`);
       if (d.easing !== undefined && !EASINGS.has(d.easing)) {
-        throw rigError('C2V_RIG_SCHEMA', `Invalid easing "${d.easing}" in camera driver ${d.id}`);
+        throw rigError('C2V_RIG_SCHEMA', `Invalid easing "${d.easing}" in ${labelPrefix} driver ${d.id}`);
       }
       if (!Array.isArray(d.keys) || !d.keys.length) {
-        throw rigError('C2V_RIG_SCHEMA', `Empty keys in camera driver ${d.id}`);
+        throw rigError('C2V_RIG_SCHEMA', `Empty keys in ${labelPrefix} driver ${d.id}`);
       }
       const parsedCamKeys = [];
       for (let i = 0; i < d.keys.length; i++) {
         const k = d.keys[i];
         if (!Array.isArray(k) || (k.length !== 2 && k.length !== 3) || !Number.isFinite(k[0])) {
-          throw rigError('C2V_RIG_SCHEMA', `Bad keyframe in camera driver ${d.id}`);
+          throw rigError('C2V_RIG_SCHEMA', `Bad keyframe in ${labelPrefix} driver ${d.id}`);
         }
         const segEase = k.length === 3 ? k[2] : undefined;
         if (segEase !== undefined && !EASINGS.has(segEase)) {
-          throw rigError('C2V_RIG_SCHEMA', `Invalid segment easing "${segEase}" in camera driver ${d.id}`);
+          throw rigError('C2V_RIG_SCHEMA', `Invalid segment easing "${segEase}" in ${labelPrefix} driver ${d.id}`);
         }
         if (i > 0 && k[0] <= d.keys[i - 1][0]) {
-          throw rigError('C2V_RIG_SCHEMA', `Non-ascending keyframes in camera driver ${d.id}`);
+          throw rigError('C2V_RIG_SCHEMA', `Non-ascending keyframes in ${labelPrefix} driver ${d.id}`);
         }
         const rawV = k[1];
         if (Number.isFinite(rawV)) {
@@ -1073,36 +1438,165 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
           parsedCamKeys.push(segEase ? [k[0], 'current', segEase] : [k[0], 'current']);
         } else if (rawV && typeof rawV === 'object' && typeof rawV.to === 'string' && d.target !== 'fov') {
           const toRef = parseRef(rawV.to, entities);
-          validateAnchorExists(entities.get(toRef.entity), toRef.member, `camera driver ${d.id}`);
+          validateAnchorExists(entities.get(toRef.entity), toRef.member, `${labelPrefix} driver ${d.id}`);
           const offset = rawV.offset ?? 0;
-          if (!Number.isFinite(offset)) throw rigError('C2V_RIG_SCHEMA', `Non-finite offset in camera driver ${d.id}`);
+          if (!Number.isFinite(offset)) throw rigError('C2V_RIG_SCHEMA', `Non-finite offset in ${labelPrefix} driver ${d.id}`);
           const targetObj = { _to: toRef, offset };
           parsedCamKeys.push(segEase ? [k[0], targetObj, segEase] : [k[0], targetObj]);
         } else {
-          throw rigError('C2V_RIG_SCHEMA', `Bad keyframe value in camera driver ${d.id}`);
+          throw rigError('C2V_RIG_SCHEMA', `Bad keyframe value in ${labelPrefix} driver ${d.id}`);
         }
       }
-      if (d.startEvent !== undefined) parseTimeExpr(d.startEvent, events, frames, `camera driver ${d.id}.startEvent`, false);
-      if (d.stopEvent !== undefined) parseTimeExpr(d.stopEvent, events, frames, `camera driver ${d.id}.stopEvent`, true);
-      camDrivers.push({ ...d, keys: parsedCamKeys, _currentSnap: new Map() });
+      if (d.startEvent !== undefined) parseTimeExpr(d.startEvent, events, drvBoundFrames, `${labelPrefix} driver ${d.id}.startEvent`, false);
+      if (d.stopEvent !== undefined) parseTimeExpr(d.stopEvent, events, drvBoundFrames, `${labelPrefix} driver ${d.id}.stopEvent`, true);
+      camDrivers.push({ ...d, clock, keys: parsedCamKeys, _currentSnap: new Map() });
     }
-    cameraSpec = { fov, position, target, keepInFrame, drivers: camDrivers };
+    return { fov, position, target, keepInFrame, checkOcclusion, safeZones, drivers: camDrivers };
+  };
+
+  let cameraSpec = null;
+  if (spec.camera !== undefined && spec.camera !== null) {
+    cameraSpec = parseCameraObject(spec.camera, 'camera');
   }
 
-  // 5. Compile-time forward pass: f = 0 .. frames - 1
+  // Validate optional Editorial Shot Graph schema upfront (cameras + shot partition + signed event expressions)
+  let editorialSpec = null;
+  const namedCameraSpecs = new Map();
+  if (hasEditorial) {
+    const ed = spec.editorial;
+    if (ed.cameras !== undefined) {
+      if (!ed.cameras || typeof ed.cameras !== 'object' || Array.isArray(ed.cameras)) {
+        throw rigError('C2V_EDITORIAL_SCHEMA', 'editorial.cameras must be an object map of named cameras');
+      }
+      for (const [camId, camObj] of Object.entries(ed.cameras)) {
+        if (!ID_RE.test(camId)) {
+          throw rigError('C2V_EDITORIAL_SCHEMA', `Invalid editorial camera ID "${camId}"`);
+        }
+        namedCameraSpecs.set(camId, parseCameraObject(camObj, `editorial.cameras.${camId}`));
+      }
+    }
+    if (cameraSpec && !namedCameraSpecs.has('default')) {
+      namedCameraSpecs.set('default', cameraSpec);
+    }
+    if (!Array.isArray(ed.shots) || ed.shots.length === 0) {
+      throw rigError('C2V_EDITORIAL_SCHEMA', 'editorial.shots must be a non-empty array');
+    }
+    const parsedShots = [];
+    const seenShots = new Set();
+    let expectedStart = 0;
+    for (let i = 0; i < ed.shots.length; i++) {
+      const sh = ed.shots[i];
+      if (!sh || typeof sh !== 'object' || !ID_RE.test(sh.id ?? '') || seenShots.has(sh.id)) {
+        throw rigError('C2V_EDITORIAL_SCHEMA', `Invalid or duplicate editorial.shots[${i}].id: ${sh?.id}`);
+      }
+      seenShots.add(sh.id);
+      if (!Array.isArray(sh.editRange) || sh.editRange.length !== 2 ||
+          !Number.isInteger(sh.editRange[0]) || !Number.isInteger(sh.editRange[1])) {
+        throw rigError('C2V_EDITORIAL_SCHEMA', `Invalid editRange on shot "${sh.id}": expected [startInt, endInt]`);
+      }
+      const [e0, e1] = sh.editRange;
+      if (e0 !== expectedStart || e1 <= e0 || e1 > editFrames) {
+        throw rigError(
+          'C2V_EDITORIAL_SCHEMA',
+          `Shot "${sh.id}" editRange [${e0}, ${e1}) must contiguously partition [0, ${editFrames}) (expected start=${expectedStart})`
+        );
+      }
+      expectedStart = e1;
+      const hudOnly = Boolean(sh.hudOnly);
+      let camId = sh.camera ?? (namedCameraSpecs.has('default') ? 'default' : null);
+      if (!hudOnly) {
+        if (typeof camId !== 'string' || !namedCameraSpecs.has(camId)) {
+          throw rigError('C2V_EDITORIAL_SCHEMA', `Shot "${sh.id}" references unknown camera "${sh.camera}"`);
+        }
+      } else if (camId !== null && !namedCameraSpecs.has(camId)) {
+        throw rigError('C2V_EDITORIAL_SCHEMA', `hudOnly shot "${sh.id}" references unknown camera "${sh.camera}"`);
+      }
+      let worldStartParsed = null;
+      let worldContinue = false;
+      let speed = 1.0;
+      if (sh.worldMap === undefined || sh.worldMap === 'continue') {
+        worldContinue = true;
+      } else if (sh.worldMap && typeof sh.worldMap === 'object' && !Array.isArray(sh.worldMap)) {
+        if (sh.worldMap.speed !== undefined) {
+          if (!Number.isFinite(sh.worldMap.speed) || sh.worldMap.speed < 0) {
+            throw rigError('C2V_EDITORIAL_SCHEMA', `Invalid worldMap.speed (${sh.worldMap.speed}) on shot "${sh.id}": expected finite >= 0`);
+          }
+          speed = sh.worldMap.speed;
+        }
+        if (sh.worldMap.start === undefined || sh.worldMap.start === 'continue') {
+          worldContinue = true;
+        } else {
+          worldStartParsed = parseSignedTimeExpr(sh.worldMap.start, events, frames, `shot "${sh.id}".worldMap.start`);
+        }
+      } else {
+        throw rigError('C2V_EDITORIAL_SCHEMA', `Invalid worldMap on shot "${sh.id}"`);
+      }
+      let transition = { type: 'cut', durationFrames: 0 };
+      if (sh.transition !== undefined && sh.transition !== null) {
+        const tType = typeof sh.transition === 'string' ? sh.transition : sh.transition.type;
+        const tDur = typeof sh.transition === 'object' ? (sh.transition.durationFrames ?? 0) : 0;
+        if (!EDITORIAL_TRANSITIONS.has(tType) || !Number.isInteger(tDur) || tDur < 0) {
+          throw rigError('C2V_EDITORIAL_SCHEMA', `Invalid transition on shot "${sh.id}"`);
+        }
+        transition = { type: tType, durationFrames: tDur };
+      }
+      let pip = null;
+      if (sh.pip !== undefined && sh.pip !== null) {
+        if (typeof sh.pip !== 'object' || !namedCameraSpecs.has(sh.pip.camera)) {
+          throw rigError('C2V_EDITORIAL_SCHEMA', `Invalid pip.camera "${sh.pip?.camera}" on shot "${sh.id}"`);
+        }
+        if (!Array.isArray(sh.pip.rect) || sh.pip.rect.length !== 4 || !sh.pip.rect.every(Number.isFinite) ||
+            sh.pip.rect[2] <= 0 || sh.pip.rect[3] <= 0) {
+          throw rigError('C2V_EDITORIAL_SCHEMA', `Invalid pip.rect on shot "${sh.id}": expected [x, y, w>0, h>0]`);
+        }
+        pip = {
+          camera: sh.pip.camera,
+          rect: [...sh.pip.rect],
+          borderColor: typeof sh.pip.borderColor === 'string' ? sh.pip.borderColor : '#38BDF8',
+          ...(typeof sh.pip.label === 'string' ? { label: sh.pip.label } : {}),
+        };
+      }
+      const audioMode = sh.audioMode ?? 'inherit';
+      if (!EDITORIAL_AUDIO_MODES.has(audioMode)) {
+        throw rigError('C2V_EDITORIAL_SCHEMA', `Invalid audioMode "${audioMode}" on shot "${sh.id}"`);
+      }
+      parsedShots.push({
+        id: sh.id,
+        editRange: [e0, e1],
+        camera: camId,
+        hudOnly,
+        worldContinue,
+        worldStartParsed,
+        speed,
+        transition,
+        pip,
+        audioMode,
+      });
+    }
+    if (expectedStart !== editFrames) {
+      throw rigError(
+        'C2V_EDITORIAL_SCHEMA',
+        `editorial.shots end at frame ${expectedStart}, expected full editFrames=${editFrames}`
+      );
+    }
+    editorialSpec = { worldFrames: frames, editFrames, shots: parsedShots };
+  }
+
+  // 5. Compile-time forward pass: f = 0 .. frames - 1 (world simulation clock)
   const rawFrames = new Array(frames);
   const prevLimbState = new Map();
-  let lastCamState = cameraSpec
-    ? {
-        'position.x': cameraSpec.position[0],
-        'position.y': cameraSpec.position[1],
-        'position.z': cameraSpec.position[2],
-        'target.x': cameraSpec.target[0],
-        'target.y': cameraSpec.target[1],
-        'target.z': cameraSpec.target[2],
-        fov: cameraSpec.fov,
-      }
-    : null;
+  const makeCamState = cs => ({
+    'position.x': cs.position[0],
+    'position.y': cs.position[1],
+    'position.z': cs.position[2],
+    'target.x': cs.target[0],
+    'target.y': cs.target[1],
+    'target.z': cs.target[2],
+    fov: cs.fov,
+  });
+  let lastCamState = cameraSpec ? makeCamState(cameraSpec) : null;
+  const namedCamStates = new Map([...namedCameraSpecs.entries()].map(([cid, cs]) => [cid, makeCamState(cs)]));
+  const namedCamWorldTables = new Map([...namedCameraSpecs.keys()].map(cid => [cid, new Array(frames)]));
   const makeInitialPose = e => ({
     x: e.x, y: e.y, z: e.z,
     w: e.rest.w, h: e.rest.h, d: e.rest.d,
@@ -1117,6 +1611,7 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
   const prevAttach = new Map();       // entityId -> active attach relation at f-1
   const spanEverActive = new Map();   // relId -> boolean
   const coupleRefSnap = new Map();    // relId -> source value at refFrame
+  const coupleBlendState = new Map(); // relId -> { startFrame, v0, vTarget } for C¹ couple.blendFrames
   const prevContactState = new Map(); // eventId -> { crossOk, diff } from f-1
   const contactProbe = new Map();     // eventId -> closest approach stats (used only when collectDiagnostics=true)
 
@@ -1128,6 +1623,7 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
     const snapPrevAttach = new Map(prevAttach);
     const snapSpanEver = new Map(spanEverActive);
     const snapCoupleRef = new Map(coupleRefSnap);
+    const snapCoupleBlend = new Map([...coupleBlendState.entries()].map(([k, v]) => [k, { ...v }]));
     const snapPrevRel = allDrivers.map(d => d._prevRelVal);
     const snapSpringInit = allDrivers.map(d => [d._releaseDelta, d._releaseAnchorSide, d._releaseCrossAnchor]);
     const snapInitVel = allDrivers.map(d => d._initVel);
@@ -1150,6 +1646,7 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
         prevAttach.clear(); for (const [k, v] of snapPrevAttach) prevAttach.set(k, v);
         spanEverActive.clear(); for (const [k, v] of snapSpanEver) spanEverActive.set(k, v);
         coupleRefSnap.clear(); for (const [k, v] of snapCoupleRef) coupleRefSnap.set(k, v);
+        coupleBlendState.clear(); for (const [k, v] of snapCoupleBlend) coupleBlendState.set(k, { ...v });
         for (let i = 0; i < allDrivers.length; i++) {
           allDrivers[i]._prevRelVal = snapPrevRel[i];
           [allDrivers[i]._releaseDelta, allDrivers[i]._releaseAnchorSide, allDrivers[i]._releaseCrossAnchor] = snapSpringInit[i];
@@ -1434,7 +1931,30 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
           const sPose = poses.get(rel._source.entity);
           const srcVal = sPose[rel._source.member];
           const baseSrc = coupleRefSnap.has(rel.id) ? coupleRefSnap.get(rel.id) : srcVal;
-          const val = (rel.refValue ?? 0) + rel.gain * (srcVal - baseSrc);
+          const rawVal = (rel.refValue ?? 0) + rel.gain * (srcVal - baseSrc);
+          let val = rawVal;
+          if (rel.blendFrames > 0) {
+            if (!coupleBlendState.has(rel.id)) {
+              const v0 = lastFrameDelta.get(eid)?.[rel._target.member] ?? 0;
+              const prevSrc = f > 0 ? rawFrames[f - 1]?.entities?.[rel._source.entity]?.[rel._source.member] : undefined;
+              const srcStep = Number.isFinite(prevSrc)
+                ? srcVal - prevSrc
+                : (lastFrameDelta.get(rel._source.entity)?.[rel._source.member] ?? 0);
+              coupleBlendState.set(rel.id, {
+                startFrame: f,
+                v0,
+                vTarget: rel.gain * srcStep,
+              });
+            }
+            const bs = coupleBlendState.get(rel.id);
+            const dt = f - bs.startFrame;
+            if (dt >= 0 && dt < rel.blendFrames) {
+              const u = dt / rel.blendFrames;
+              const om = 1 - u;
+              // Exact C⁰+C¹ Hermite error decay: e(0)=0, e'(0)=v0-vTarget, e(1)=0, e'(1)=0 (zero steady-state phase drift!)
+              val = rawVal + (bs.v0 - bs.vTarget) * rel.blendFrames * u * om * om;
+            }
+          }
           if (!Number.isFinite(val)) throw rigError('C2V_RIG_SCHEMA', `Non-finite couple value in ${rel.id}`);
           if ((rel._target.member === 'w' || rel._target.member === 'h' || rel._target.member === 'd') && val < 0) {
             throw rigError('C2V_RIG_SCHEMA', `Negative coupled dimension ${rel._target.member}=${val} in ${rel.id} at frame ${f}`);
@@ -2034,10 +2554,9 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
       frameEntities[eid] = freezeEntityFrame(entities.get(eid), poses.get(eid), st, vis, managedMap.get(eid), activeLayer);
     }
 
-    // 5g. Resolve optional declarative 3D camera pose for frame f
-    let frameCamera = null;
-    if (cameraSpec) {
-      const camState = { ...lastCamState };
+    // 5g. Resolve optional declarative 3D camera pose (& named editorial cameras) for world frame f
+    const stepCameraAtFrame = (cs, prevState, frameIdx, boundFrames, clockFilter, labelId, getAnchorPt) => {
+      const camState = { ...prevState };
       const camWritten = new Map();
       const evalCamKey = (d, keyIdx, v, ax) => {
         if (typeof v === 'number') return v;
@@ -2045,25 +2564,26 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
           if (!d._currentSnap.has(keyIdx)) d._currentSnap.set(keyIdx, camState[d.target]);
           return d._currentSnap.get(keyIdx);
         }
-        const pt = worldAnchor(entities.get(v._to.entity), poses.get(v._to.entity), v._to.member);
+        const pt = getAnchorPt(v._to.entity, v._to.member);
         return pt[ax] + (v.offset ?? 0);
       };
-      for (const d of cameraSpec.drivers) {
-        const startF = d.startEvent === undefined ? 0 : resolveBound(d.startEvent, events, frames, false);
-        if (startF === null || f < startF) continue;
-        const stopF = d.stopEvent === undefined ? null : resolveBound(d.stopEvent, events, frames, true);
-        if (stopF !== null && f > stopF) continue;
-        if (d.when && !isWindowActive(d.when, f, events, frames)) continue;
+      for (const d of cs.drivers) {
+        if (d.clock !== clockFilter) continue;
+        const startF = d.startEvent === undefined ? 0 : resolveBound(d.startEvent, events, boundFrames, false);
+        if (startF === null || frameIdx < startF) continue;
+        const stopF = d.stopEvent === undefined ? null : resolveBound(d.stopEvent, events, boundFrames, true);
+        if (stopF !== null && frameIdx > stopF) continue;
+        if (d.when && !isWindowActive(d.when, frameIdx, events, boundFrames)) continue;
         if (camWritten.has(d.target)) {
           const sources = [camWritten.get(d.target), d.id];
           recordDiag(
-            `C2V_OVERCONSTRAINED:camera:${d.target}:${sources.join(',')}`,
-            rigError('C2V_OVERCONSTRAINED', `Multiple active camera drivers on camera.${d.target} at frame ${f}`,
-              { frame: f, entity: 'camera', dof: d.target, sources }),
-            f
+            `C2V_OVERCONSTRAINED:${labelId}:${d.target}:${sources.join(',')}`,
+            rigError('C2V_OVERCONSTRAINED', `Multiple active camera drivers on ${labelId}.${d.target} at frame ${frameIdx}`,
+              { frame: frameIdx, entity: labelId, dof: d.target, sources }),
+            frameIdx
           );
         }
-        const localT = d.startEvent === undefined ? f : f - startF;
+        const localT = d.startEvent === undefined ? frameIdx : frameIdx - startF;
         const ax = d.target.includes('.') ? d.target.split('.')[1] : null;
         const keys = d.keys;
         let val;
@@ -2078,13 +2598,46 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
         camState[d.target] = val;
         camWritten.set(d.target, d.id);
       }
-      lastCamState = camState;
-      frameCamera = Object.freeze({
-        position: Object.freeze({ x: camState['position.x'], y: camState['position.y'], z: camState['position.z'] }),
-        target: Object.freeze({ x: camState['target.x'], y: camState['target.y'], z: camState['target.z'] }),
-        fov: camState.fov,
-        keepInFrame: Object.freeze([...cameraSpec.keepInFrame]),
-      });
+      const activeSafeZones = (cs.safeZones ?? [])
+        .filter(z => !z.when || isWindowActive(z.when, frameIdx, events, boundFrames))
+        .map(z => Object.freeze({
+          id: z.id,
+          x: z.x,
+          y: z.y,
+          w: z.w,
+          h: z.h,
+          excludeEntities: Object.freeze([...z.excludeEntities]),
+        }));
+      return {
+        nextState: camState,
+        snapshot: Object.freeze({
+          position: Object.freeze({ x: camState['position.x'], y: camState['position.y'], z: camState['position.z'] }),
+          target: Object.freeze({ x: camState['target.x'], y: camState['target.y'], z: camState['target.z'] }),
+          fov: camState.fov,
+          keepInFrame: Object.freeze([...cs.keepInFrame]),
+          ...(activeSafeZones.length ? { safeZones: Object.freeze(activeSafeZones) } : {}),
+          ...(cs.checkOcclusion?.length ? { checkOcclusion: Object.freeze([...cs.checkOcclusion]) } : {}),
+        }),
+      };
+    };
+
+    const getWorldAnchorPt = (eid, member) => worldAnchor(entities.get(eid), poses.get(eid), member);
+    let frameCamera = null;
+    if (cameraSpec) {
+      const stepped = stepCameraAtFrame(cameraSpec, lastCamState, f, frames, 'world', 'camera', getWorldAnchorPt);
+      lastCamState = stepped.nextState;
+      frameCamera = stepped.snapshot;
+    }
+    if (hasEditorial) {
+      for (const [cid, cs] of namedCameraSpecs.entries()) {
+        if (cid === 'default' && cs === cameraSpec && frameCamera) {
+          namedCamWorldTables.get(cid)[f] = frameCamera;
+        } else {
+          const stepped = stepCameraAtFrame(cs, namedCamStates.get(cid), f, frames, 'world', `camera:${cid}`, getWorldAnchorPt);
+          namedCamStates.set(cid, stepped.nextState);
+          namedCamWorldTables.get(cid)[f] = stepped.snapshot;
+        }
+      }
     }
 
     rawFrames[f] = {
@@ -2142,10 +2695,11 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
     return null;
   }
 
-  // 7. Attach 1st-order derived kinematics (vx, vy, speed in px/frame), complete resolved event timetable, and triggered flags
-  const resolvedEvents = Object.freeze(Object.fromEntries([...events.entries()].map(([id, ev]) => [id, ev.resolved])));
-  const table = new Array(frames);
+  // 7. Attach 1st-order derived kinematics (vx, vy, vz, speed, motionDelta), complete resolved event timetable, and triggered flags
+  const resolvedWorldEvents = Object.freeze(Object.fromEntries([...events.entries()].map(([id, ev]) => [id, ev.resolved])));
+  const worldTable = new Array(frames);
   const cleanZero = (v) => (Math.abs(v) < EPS ? 0 : v);
+  const frozenAssets = assetSpecs.length ? Object.freeze(assetSpecs) : null;
   for (let f = 0; f < frames; f++) {
     const triggered = Object.create(null);
     for (const [id, ev] of events) triggered[id] = ev.resolved <= f;
@@ -2154,35 +2708,318 @@ function compileRigCore(spec, { collectDiagnostics = false, diag = null } = {}) 
     const frameEntitiesWithVel = Object.create(null);
     for (const eid of entityIds) {
       const cur = rawFrames[f].entities[eid];
-      const p0 = rawFrames[prevIdx].entities[eid].anchors.center;
+      const prevEnt = rawFrames[prevIdx].entities[eid];
+      const p0 = prevEnt.anchors.center;
       const p1 = rawFrames[nextIdx].entities[eid].anchors.center;
       const vx = cleanZero(p1.x - p0.x);
       const vy = cleanZero(p1.y - p0.y);
       const vz = cleanZero((p1.z ?? 0) - (p0.z ?? 0));
       const speed = cleanZero(Math.hypot(vx, vy, vz));
-      frameEntitiesWithVel[eid] = Object.freeze({ ...cur, vx, vy, vz, speed });
+      const motionDelta = f === 0
+        ? Object.freeze({ dx: 0, dy: 0, dz: 0, drotX: 0, drotY: 0, drotZ: 0 })
+        : computeEntityMotionDelta(prevEnt, cur);
+      frameEntitiesWithVel[eid] = Object.freeze({ ...cur, vx, vy, vz, speed, motionDelta });
     }
-    table[f] = Object.freeze({
+    const camNow = rawFrames[f].camera;
+    const camPrev = f > 0 ? rawFrames[f - 1].camera : camNow;
+    worldTable[f] = Object.freeze({
       frame: f,
       frames,
       fps,
       entities: Object.freeze(frameEntitiesWithVel),
       limbs: rawFrames[f].limbs,
-      camera: rawFrames[f].camera,
-      events: resolvedEvents,
+      camera: camNow,
+      ...(camPrev ? { prevCamera: camPrev } : {}),
+      ...(frozenAssets ? { assets: frozenAssets } : {}),
+      events: resolvedWorldEvents,
       triggered: Object.freeze(triggered),
     });
   }
 
-  function sample(f) {
-    if (!Number.isSafeInteger(f) || f < 0 || f >= frames) throw rigError('C2V_RIG_RANGE', `Frame ${f} outside [0, ${frames})`);
-    return table[f];
+  const sampleWorldContinuousFn = (tWorld, opts = {}) =>
+    sampleRigContinuous(worldTable, tWorld, { ...opts, _entities: entities });
+
+  // 8. Optional Dual-Clock Editorial Shot Graph projection (t_e <-> t_w)
+  if (!hasEditorial) {
+    function sample(f) {
+      if (!Number.isSafeInteger(f) || f < 0 || f >= frames) throw rigError('C2V_RIG_RANGE', `Frame ${f} outside [0, ${frames})`);
+      return worldTable[f];
+    }
+    sample.frames = frames;
+    sample.worldFrames = frames;
+    sample.fps = fps;
+    sample.events = resolvedWorldEvents;
+    sample.worldEvents = resolvedWorldEvents;
+    sample.order = Object.freeze([...entityIds]);
+    sample.hasEditorial = false;
+    sample.editorial = null;
+    sample.assets = frozenAssets;
+    sample.worldSample = sample;
+    sample.sampleWorldContinuous = sampleWorldContinuousFn;
+    return sample;
   }
-  sample.frames = frames;
-  sample.fps = fps;
-  sample.events = resolvedEvents;
-  sample.order = Object.freeze([...entityIds]);
-  return sample;
+
+  // Resolve shot worldMap starts against resolved worldEvents
+  const resolvedShots = [];
+  const cutFrames = [];
+  const freezeRanges = [];
+  let prevShotEndWorld = 0;
+  for (let i = 0; i < editorialSpec.shots.length; i++) {
+    const sh = editorialSpec.shots[i];
+    const [e0, e1] = sh.editRange;
+    const dur = e1 - e0;
+    const worldStart = sh.worldContinue
+      ? (i === 0 ? 0 : prevShotEndWorld)
+      : resolveSignedTimeExpr(sh.worldStartParsed, resolvedWorldEvents, frames, `shot "${sh.id}".worldMap.start`);
+    if (worldStart < 0 || worldStart > frames - 1) {
+      throw rigError('C2V_EDITORIAL_RANGE', `Shot "${sh.id}" worldStart=${worldStart} outside [0, ${frames - 1}]`);
+    }
+    const lastWorld = worldStart + (dur - 1) * sh.speed;
+    if (lastWorld > frames - 1 + 1e-4) {
+      throw rigError(
+        'C2V_EDITORIAL_RANGE',
+        `Shot "${sh.id}" reaches world frame ${lastWorld.toFixed(2)} exceeding worldFrames-1 (${frames - 1})`
+      );
+    }
+    const worldEnd = Math.min(frames - 1, worldStart + dur * sh.speed);
+    prevShotEndWorld = worldEnd;
+    if (e0 > 0) cutFrames.push(e0);
+    if (sh.speed === 0) freezeRanges.push(Object.freeze([e0, e1]));
+    resolvedShots.push(Object.freeze({
+      id: sh.id,
+      editRange: Object.freeze([e0, e1]),
+      worldStart: +worldStart.toFixed(4),
+      worldEnd: +worldEnd.toFixed(4),
+      speed: sh.speed,
+      camera: sh.camera,
+      hudOnly: sh.hudOnly,
+      transition: Object.freeze({ ...sh.transition }),
+      pip: sh.pip ? Object.freeze({ ...sh.pip, rect: Object.freeze([...sh.pip.rect]) }) : null,
+      audioMode: sh.audioMode,
+    }));
+  }
+
+  const editorialBase = {
+    worldFrames: frames,
+    editFrames,
+    shots: Object.freeze(resolvedShots),
+    cutFrames: Object.freeze(cutFrames),
+    freezeRanges: Object.freeze(freezeRanges),
+    cameraIds: Object.freeze([...namedCameraSpecs.keys()]),
+  };
+
+  // Project all world events onto the edit clock (aud_* stay native on edit clock)
+  const projectedEventsObj = Object.create(null);
+  const eventOccurrencesObj = Object.create(null);
+  for (const [evId, ev] of events) {
+    if (evId.startsWith('aud_')) {
+      projectedEventsObj[evId] = ev.resolved;
+      const sh = resolvedShots.find(s => ev.resolved >= s.editRange[0] && ev.resolved < s.editRange[1]);
+      eventOccurrencesObj[evId] = Object.freeze([
+        Object.freeze({
+          shotId: sh?.id ?? resolvedShots[0].id,
+          editFrame: ev.resolved,
+          worldFrame: null,
+          speed: 1,
+          audioMode: 'inherit',
+          hudOnly: Boolean(sh?.hudOnly),
+        }),
+      ]);
+    } else {
+      const hits = projectWorldEventToEdit(editorialBase, ev.resolved);
+      eventOccurrencesObj[evId] = Object.freeze(hits);
+      const primary = hits.find(h => h.audioMode !== 'mute_world_sfx' && h.speed > 0) ?? hits[0] ?? null;
+      projectedEventsObj[evId] = primary ? primary.editFrame : null;
+    }
+  }
+  const resolvedEditEvents = Object.freeze(projectedEventsObj);
+  const editorialMeta = Object.freeze({
+    ...editorialBase,
+    eventOccurrences: Object.freeze(eventOccurrencesObj),
+    projectWorldEventToEdit: (wFrame) => projectWorldEventToEdit(editorialBase, wFrame),
+  });
+
+  // Helper to evaluate a named camera at (tWorld, editFrame) including optional clock:"edit" drivers
+  const evalNamedCameraAt = (camId, tWorld, editF, worldSnapAtEdit) => {
+    if (!camId || !namedCameraSpecs.has(camId)) return null;
+    const cs = namedCameraSpecs.get(camId);
+    const wTable = namedCamWorldTables.get(camId);
+    const clampedW = Math.max(0, Math.min(frames - 1, tWorld));
+    const w0 = Math.floor(clampedW);
+    const w1 = Math.min(frames - 1, w0 + 1);
+    const baseCam = interpolateCameraSnapshots(wTable[w0], wTable[w1], clampedW - w0);
+    const editDrivers = cs.drivers.filter(d => d.clock === 'edit');
+    if (editDrivers.length === 0) return baseCam;
+
+    const camState = {
+      'position.x': baseCam.position.x,
+      'position.y': baseCam.position.y,
+      'position.z': baseCam.position.z,
+      'target.x': baseCam.target.x,
+      'target.y': baseCam.target.y,
+      'target.z': baseCam.target.z,
+      fov: baseCam.fov,
+    };
+    const editEventsMap = new Map(Object.entries(resolvedEditEvents).map(([k, v]) => [k, { resolved: v }]));
+    const evalEditKey = (d, v, ax) => {
+      if (typeof v === 'number') return v;
+      if (v === 'current') return camState[d.target];
+      const ent = worldSnapAtEdit?.entities?.[v._to.entity];
+      const pt = ent?.anchors?.[v._to.member];
+      return (pt?.[ax] ?? 0) + (v.offset ?? 0);
+    };
+    for (const d of editDrivers) {
+      const startF = d.startEvent === undefined ? 0 : resolveBound(d.startEvent, editEventsMap, editFrames, false);
+      if (startF === null || editF < startF) continue;
+      const stopF = d.stopEvent === undefined ? null : resolveBound(d.stopEvent, editEventsMap, editFrames, true);
+      if (stopF !== null && editF > stopF) continue;
+      if (d.when && !isWindowActive(d.when, editF, editEventsMap, editFrames)) continue;
+      const localT = d.startEvent === undefined ? editF : editF - startF;
+      const ax = d.target.includes('.') ? d.target.split('.')[1] : null;
+      const keys = d.keys;
+      let val;
+      if (localT <= keys[0][0]) val = evalEditKey(d, keys[0][1], ax);
+      else if (localT >= keys.at(-1)[0]) val = evalEditKey(d, keys.at(-1)[1], ax);
+      else {
+        const j = keys.findIndex(([k]) => k >= localT);
+        const [a, va] = keys[j - 1], [b, vb, segEase] = keys[j];
+        const u = applyEasing((localT - a) / (b - a), segEase ?? d.easing ?? 'linear');
+        val = evalEditKey(d, va, ax) + (evalEditKey(d, vb, ax) - evalEditKey(d, va, ax)) * u;
+      }
+      camState[d.target] = val;
+    }
+    const activeSafeZones = (cs.safeZones ?? [])
+      .filter(z => !z.when || isWindowActive(z.when, editF, editEventsMap, editFrames))
+      .map(z => Object.freeze({
+        id: z.id, x: z.x, y: z.y, w: z.w, h: z.h,
+        excludeEntities: Object.freeze([...z.excludeEntities]),
+      }));
+    return Object.freeze({
+      position: Object.freeze({ x: camState['position.x'], y: camState['position.y'], z: camState['position.z'] }),
+      target: Object.freeze({ x: camState['target.x'], y: camState['target.y'], z: camState['target.z'] }),
+      fov: camState.fov,
+      keepInFrame: baseCam.keepInFrame,
+      ...(activeSafeZones.length ? { safeZones: Object.freeze(activeSafeZones) } : (baseCam.safeZones ? { safeZones: baseCam.safeZones } : {})),
+      ...(baseCam.checkOcclusion ? { checkOcclusion: baseCam.checkOcclusion } : {}),
+    });
+  };
+
+  // Build edit-clock frame table [0 .. editFrames - 1]
+  const editTable = new Array(editFrames);
+  const zeroMotionDelta = Object.freeze({ dx: 0, dy: 0, dz: 0, drotX: 0, drotY: 0, drotZ: 0 });
+  for (let e = 0; e < editFrames; e++) {
+    const sh = resolvedShots.find(s => e >= s.editRange[0] && e < s.editRange[1]);
+    const shotLocalFrame = e - sh.editRange[0];
+    const shotDuration = sh.editRange[1] - sh.editRange[0];
+    const isCutFrame = shotLocalFrame === 0 && e > 0;
+    const tWorld = Math.max(0, Math.min(frames - 1, sh.worldStart + shotLocalFrame * sh.speed));
+    const prevTWorld = isCutFrame || sh.speed === 0
+      ? tWorld
+      : Math.max(0, Math.min(frames - 1, tWorld - sh.speed));
+
+    const curWorldSnap = sampleWorldContinuousFn(tWorld);
+    const prevWorldSnap = (isCutFrame || sh.speed === 0) ? curWorldSnap : sampleWorldContinuousFn(prevTWorld);
+
+    const frameEntitiesEdit = Object.create(null);
+    for (const eid of entityIds) {
+      const curEnt = curWorldSnap.entities[eid];
+      const prevEnt = prevWorldSnap.entities[eid];
+      const motionDelta = (isCutFrame || sh.speed === 0 || sh.hudOnly)
+        ? zeroMotionDelta
+        : computeEntityMotionDelta(prevEnt, curEnt);
+      const vx = cleanZero(motionDelta.dx);
+      const vy = cleanZero(motionDelta.dy);
+      const vz = cleanZero(motionDelta.dz);
+      frameEntitiesEdit[eid] = Object.freeze({
+        ...curEnt,
+        vx,
+        vy,
+        vz,
+        speed: cleanZero(Math.hypot(vx, vy, vz)),
+        motionDelta,
+      });
+    }
+
+    const activeCamera = sh.hudOnly ? null : evalNamedCameraAt(sh.camera, tWorld, e, curWorldSnap);
+    const prevCamera = sh.hudOnly
+      ? null
+      : (isCutFrame ? activeCamera : evalNamedCameraAt(sh.camera, prevTWorld, Math.max(0, e - 1), prevWorldSnap));
+
+    let pipResolved = null;
+    if (sh.pip && !sh.hudOnly) {
+      pipResolved = Object.freeze({
+        ...sh.pip,
+        resolvedCamera: evalNamedCameraAt(sh.pip.camera, tWorld, e, curWorldSnap),
+      });
+    }
+
+    const transDur = sh.transition.durationFrames ?? 0;
+    const transProgress = transDur > 0 ? Math.min(1, shotLocalFrame / transDur) : 1;
+    const triggered = Object.create(null);
+    for (const [id, ev] of events) {
+      triggered[id] = id.startsWith('aud_') ? ev.resolved <= e : ev.resolved <= tWorld + 1e-6;
+    }
+
+    editTable[e] = Object.freeze({
+      frame: e,
+      frames: editFrames,
+      worldFrame: +tWorld.toFixed(4),
+      worldFrames: frames,
+      fps,
+      entities: Object.freeze(frameEntitiesEdit),
+      limbs: curWorldSnap.limbs,
+      camera: activeCamera,
+      ...(prevCamera ? { prevCamera } : {}),
+      ...(frozenAssets ? { assets: frozenAssets } : {}),
+      events: resolvedEditEvents,
+      worldEvents: resolvedWorldEvents,
+      triggered: Object.freeze(triggered),
+      editorial: Object.freeze({
+        shotId: sh.id,
+        cameraId: sh.camera,
+        worldFrame: +tWorld.toFixed(4),
+        worldFrameInt: Math.round(tWorld),
+        speed: sh.speed,
+        hudOnly: sh.hudOnly,
+        isCutFrame,
+        shotLocalFrame,
+        shotDuration,
+        shotProgress: +(shotLocalFrame / Math.max(1, shotDuration - 1)).toFixed(4),
+        transition: Object.freeze({
+          type: sh.transition.type,
+          durationFrames: transDur,
+          progress: +transProgress.toFixed(4),
+        }),
+        pip: pipResolved,
+        audioMode: sh.audioMode,
+      }),
+    });
+  }
+
+  function sampleEdit(f) {
+    if (!Number.isSafeInteger(f) || f < 0 || f >= editFrames) {
+      throw rigError('C2V_RIG_RANGE', `Edit frame ${f} outside [0, ${editFrames})`);
+    }
+    return editTable[f];
+  }
+  function sampleWorld(w) {
+    if (!Number.isSafeInteger(w) || w < 0 || w >= frames) {
+      throw rigError('C2V_RIG_RANGE', `World frame ${w} outside [0, ${frames})`);
+    }
+    return worldTable[w];
+  }
+  sampleEdit.frames = editFrames;
+  sampleEdit.worldFrames = frames;
+  sampleEdit.fps = fps;
+  sampleEdit.events = resolvedEditEvents;
+  sampleEdit.worldEvents = resolvedWorldEvents;
+  sampleEdit.order = Object.freeze([...entityIds]);
+  sampleEdit.hasEditorial = true;
+  sampleEdit.editorial = editorialMeta;
+  sampleEdit.assets = frozenAssets;
+  sampleEdit.worldSample = sampleWorld;
+  sampleEdit.sampleWorldContinuous = sampleWorldContinuousFn;
+  return sampleEdit;
 }
 
 export function compileRig(spec) {

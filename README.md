@@ -1,99 +1,73 @@
 # Code2Video
 
-**Three-Layer Decoupled 2D/3D Programmatic Video Generation (L1 / L2 / L3) + Bidirectional Causal Audio Binding + Unified Audiovisual Verification (V1-Temporal × Dual-Source V2-AV × Byte-Locked V3) + Scope-Locked Surgical Programmatic Editing (V-Edit)** built on React, SVG, Three.js WebGL2, and Remotion.
+**Programmatic 2D/3D Video Generation, White-Box Counterfactual Verification, Source-Provenance Surgical Repair, and 3-Invariant Multi-Turn Editing** built on React, SVG, Three.js WebGL2, and Remotion.
 
-Read the full Chinese unified methodology specification in [docs/method-overview.md](docs/method-overview.md).
+- **Latest Release (v4.1)**: Four minimal first-principles axioms in `generation/v4/` + `generation/v3/stn.mjs` — see [docs/v4.1-architecture.md](docs/v4.1-architecture.md).
+- **Previous Paradigm (v2 Rig)**: Declarative $\mathbb{R}^3 \times SO(3)$ L1/L2/L3 relation solver & V-Edit in `generation/rig/` — see [docs/method-overview.md](docs/method-overview.md).
 
 ---
 
-## Architecture Overview
+## v4.1 Architecture Overview
 
 ```text
-User Prompt / Brief
+User Brief / Natural-Language Multi-Turn Edit
   │
   ▼
-[L1 · Director & Art-Direction Storyboard]   generation/rig/storyboard.mjs, director-prompt.md
-  │  Pure semantics: verbatim facts, palette/medium/look-sheet, world-scale baseline,
-  │  narrative arc, per-beat framing/camera/3-layer scenery/blocking, presence list,
-  │  and pure-semantic narration/SFX/BGM declarations (engine: "svg" | "three").
-  ├──(Phase 1: Offline TTS/SFX -> 48kHz stereo WAV -> aud_* anchors)─────────┐
-  ├──(L2 projection: structure, scale, presence, rhythm, events)             ▼
-  │                                          [L2 · Unified R^3 x SO(3) Solver + Bidirectional Audio]
-  │                                            generation/rig/compile.mjs, audio.mjs, audio-assets.mjs
-  │                                            5 orthogonal primitives (attach+layer, align, span,
-  │                                            couple, reach[xy|xz|yz|vertical3d]), exact 3x3 SO(3)
-  │                                            Euler('XYZ') composition, C1 Cubic Hermite velocity
-  │                                            inheritance (initialVelocity: "inherit"), declarative
-  │                                            camera (keepInFrame), event-anchored narration & SFX,
-  │                                            and sample-exact 48kHz offline mixdown.
-  └──(L3 projection: facts + art/staging)──▶ [L3 · Multi-Engine Renderer (svg | three)]
-                                               generation/rig/engines/index.mjs, three-stage.mjs, package.mjs
-                                               Consumes read-only rig world anchors/camera + audio envelope.
-                                               Engine 'three': single WebGLRenderer + useLayoutEffect sync +
-                                               near-plane segment-clipped THREE.Box3 -> SVG proxy projection.
-                                               Packaged into direction.json with 10 SHA-256 hashes.
-                                                 │
-                                                 ▼
-                                       [V1 · Whitebox, 3D/Audio Counterfactuals & V1-Temporal]
-                                         generation/rig/verify/v1-whitebox.mjs
-                                         V1-A: 10 SHA-256 hashes, AST firewall, 100% scanBindings,
-                                               SVG text invariants, unclamped rawStageBox frustum gate,
-                                               live Chrome 3D (x/y/z/w/h/d) & Node audio counterfactuals.
-                                         V1-Temporal: 4x3 spatial-tile motion field (flicker/local drop,
-                                               spatially-coherent step-jitter & 20fps cadence stutter,
-                                               camera-pan-immune dynamic AV event acceleration response).
-                                         V1-B: Final lossless-PNG concurrency=1 MP4 stereo SNR/lag + V1-Temporal.
-                                                 │
-                                                 ▼
-                                       [V2-AV · Dual-Source Source-Blind Audiovisual Audit]
-                                         generation/rig/verify/v2-visual-pack.mjs, v2-audit-prompt.md
-                                         Channel A: 1080p full/overlay/entity-crop/pair-crop sheets (spatial truth).
-                                         Channel B: 540p neutral-named beat_* / focus_01..N AV clips (temporal/AV truth).
-                                                 │
-                                                 ▼
-                                       [V3 · Layer-Locked Repair & Step 3 Surgical Editing (V-Edit)]
-                                         generation/rig/verify/v3-repair.mjs, generation/rig/edit.mjs
-                                         EDIT_SCOPES (L3_visual / L2_rig / L2_audio / L1_copy_style) with
-                                         disk SHA-256 byte-locks, causal propagation across geometry & audio,
-                                         and Chrome 0.0000 MAD pixel-preservation proof on untouched frames.
+[Axiom 1 · Elastic/Fixed STN Timeline & Turn Ledger]   generation/v3/stn.mjs, generation/v4/timeline-ledger.mjs
+  │  Shared single-source transition overlap (computeEffectiveOverlapFrames),
+  │  explicit durationMode ("elastic" | "fixed"), closed-loop BS.1770 loudness,
+  │  and incremental WAV caching across multi-turn edits.
+  ▼
+[Native React / SVG / Three.js Scene Authoring]        generation/v4/runtime.mjs, package.mjs
+  │  Full expressive freedom for the LLM; zero rigid template lock-in.
+  │  Build-time AST JSX source provenance (data-c2v-src="file:line"),
+  │  determinism AST firewall, and SHA-256 content-hashed Remotion bundle cache.
+  ▼
+[Axiom 2 · V1-Engine White-Box & Counterfactual Probes] generation/v4/hot-inspector.mjs, three-hook-loader.cjs
+  │  Zero-extra-render counterfactual graphic-over-text occlusion detection
+  │  (opaque foreground erasure + background contrast collapse < 0.85x WCAG),
+  │  live Three.js WebGL2 / EffectComposer blowout & frustum probes,
+  │  BS.1770 audio / dead-freeze / loop MAD telemetry, and 3-invariant edit locality
+  │  (Δdur = 0f, ΔnarLead = 0f, MAD = 0 on untouched beats).
+  ▼
+[Axiom 3 & 4 · V2-Blind -> V3-Surgical -> Cryptographic seal-final] generation/v4/v2-v3-surgical.mjs, cli.mjs
+     Source-blind evidence pack (18-frame keygrids, 1080p stills, dual-layer
+     transition strips, 540p preview MP4, scrubbed flight recorder) ->
+     provenance-ranked (file, line) localization -> 10-check cryptographic
+     delivery-receipt.json & itemized cost-ledger.json.
 ```
 
 ---
 
-## Verified Benchmark Summary (4-Task Controlled Evaluation + Surgical Editing)
+## v4.1 Paired 4-Task Blind Verification Summary
 
-All tasks below were autonomously generated end-to-end by **Gemini Helium (High)** across unseen external VibeVideoBench tasks (`D0016`, `W0047`) and true-3D stress tests (`T3D_GIMBAL_CHAIN`, `T3D_Z_IMPACT`), verified by deterministic whitebox/temporal gates, and blind-judged on final 1080p30 MP4s by an independent cross-model judge (**Gemini Carbon (High)**, 5-point scale, 0 access to code/plans):
+All 4 tasks passed **10/10 cryptographic `seal-final` checks** and were blind-evaluated in both forward and reverse slot orders by an independent multimodal judge (`Gemini Carbon High`):
 
-| Task | Engine & Duration | V1-A 3D/Depth Counterfactual | V1-B Stereo SNR & Temporal | Cross-Model Blind Judge (Initial -> Post-Surgical Edit) | Major Defects |
-| --- | --- | :---: | :---: | :---: | :---: |
-| `D0016` (VibeVideoBench unseen) | `svg` · 42s | `0.000 px` (13/13 audio) | `41.35 dB` · 0 flicker / 0 jitter | `4.5` -> **`4.5 PASS`** | `0` |
-| `T3D_GIMBAL_CHAIN` ($SO(3)$ chain) | `three` · 14s | `≤0.001 px` (2/2 audio) | `41.17 dB` · 0 flicker / 0 jitter | `4.5` -> **`4.5 PASS`** | `0` |
-| `W0047` (VibeVideoBench unseen) | `three` · 48s | `0.000 px` (1/1 audio) | `40.79 dB` · 0 flicker / 0 jitter | `4.0` -> **`4.5 PASS`** (`av_sync 5.0`) | `0` |
-| `T3D_Z_IMPACT` (Z-depth collision) | `three` · 14s | `≤0.007 px` (3/3 audio) | `39.54 dB` · 0 flicker / 0 jitter | `3.5` -> **`4.5 PASS`** (`motion 5.0`) | `0` |
-| **4-Task Mean / Pass Rate** | **2D + 3D** | **4/4 Pass (`≤0.007 px`)** | **4/4 Pass (`lag 0 ms`)** | **`4.125` -> `4.50 / 5.0` (`4/4 = 100% PASS`)** | **`0 / 4`** |
+| Task | Domain | Official Rubric (`v4.1_sealed`) | Dual-Order Blind Comparative (Mean / 100) | Wall Time (`v4.1` vs Baselines) |
+| :--- | :--- | :--- | :--- | :--- |
+| `VVB_D0099` | 65s 4D-printing explainer (TTS + SFX) | **`26 / 26` (100%)**, L3 **`4.74`** | **#1 `v4.1_sealed` (`95.5`)** > `vibevideoagent` (`87.5`) > `ours_v4.0` (`79.5`) | **`876.4s`** (**2.5×** faster than v4.0, **2.4×** faster than vva) |
+| `MT_01_4D_Hinge_Natural` | 3-turn pure natural-language editing (0 leaked `beat_id`s) | Turn 2 & Turn 3: **`Δdur = 0f`**, **`ΔnarLead = 0f`**, **`MAD = 0.000000`** | **#1 `v4.1_turn3` (`93.0`)** > `ours_v4.0_turn3` (`90.0`) | **`1579.8s`** cumulative (3 turns, `10` bundle & `22` TTS cache hits) |
+| `FV_cat_and_coffee` | 15s 13 art eras + 12 dual-layer transitions + audio | **`84 / 86` (`97.7%`)**, Temporal **`12/12` (`100%`)** | #1 `vibevideoagent` (`91.0`) > **#2 `v4.1_sealed` (`88.0`)** > `v4.1_r0` (`81.5`) > `ours_v4.0` (`77.5`) | **`689.8s`** (**2.3×** faster than v4.0, **2.8×** faster than vva) |
+| `VVB_W0063` | 8s 60fps Three.js 3D + postprocess + 120 BPM music | **`87 / 88` (`98.9%`)**, L3 **`4.64`** (`AQ 4.8`) | #1 `vibevideoagent` (`92.5`) > **#2 `v4.1_sealed` (`90.0`)** > `ours_v3` (`77.0`) | **`474.4s`** (**6.8×** faster than v3, **3.7×** faster than vva) |
 
-- **12-Arm V2 Verification Ablation (on frozen `v0` packs)**: `av_guided` eliminates false static blocking issues (`10 -> 4` vs. `full_only`), achieves `33/33` post-repair entity binding verification, cites `19/19` audiovisual clips, uniquely detects cross-modal `L2_audio` narration mismatch, and clears `4 -> 0` blocking issues in 1 repair round.
-- **Scope-Locked Surgical Editing Proofs**: Pure `L2_rig` scalar depth shift (`front_stop.z: 240 -> 180`, **0 bytes touched in `Scene.jsx`**, 0 TTS re-synthesis) deterministically cascades `-13f` across 3 dynamic physics events, 3 SFX cues, and 2 event-anchored narrations; targeted `L2_rig` / `L2_audio` / `L3_visual` edits verify **`0.0000` MAD bit-identical preservation** on untouched frames in headless Chrome.
+- **9-Case Historical Replay Probe**: `9/9 CLEAN` — reduced `D0099` false-positive advisories from `98 → 4` (`V1_HTML_OVERFLOW: 53 → 0`) while catching both previously missed real graphic-over-text occlusions (`f521`, `f807`) with `0` false positives.
+- **Paired V2+V3 Ablation (`FV_cat_and_coffee`)**: Frozen pre-repair `v4.1_r0` (`81.5`) vs sealed `v4.1_sealed` (`88.0`) confirms a **`+6.5`-point** blind gain from a single `V2-Blind → V3-Surgical` pass (`V1` advisories `14 → 0`).
 
 ---
 
 ## Repository Structure
 
 | Path | Responsibility |
-| --- | --- |
-| `generation/rig/storyboard.mjs` & `director-prompt.md` | **L1** Director Storyboard schema (`engine: 'svg' | 'three'`, `audio` cues & `narration`), mechanical gates (`@id` firewall, `lookSheet`, 3D AABB proximity audit), dual L2/L3 projections, and formal request builders |
-| `generation/rig/compile.mjs` & `audit.mjs` & `prompt.md` | **L2** Deterministic unified $\mathbb{R}^3 \times SO(3)$ relation solver (5 orthogonal primitives, true 3×3 `Euler('XYZ')` composition, `vertical3d` zenith-continuous IK, C¹ Cubic Hermite `initialVelocity: "inherit"`, declarative `camera` + `keepInFrame`, 100% bit-identical 2D fallback) |
-| `generation/rig/audio-assets.mjs` & `audio.mjs` | **L2 Audio** Offline-first audio resolver (Kokoro ONNX neural TTS / synth incl. `servo/slide/launch/detent` / file → canonical 48 kHz stereo WAV), idempotent `aud_*` materialization, event-anchored narration, anti-fake-event enforcement, and sample-exact stereo mixdown with cosine ducking & soft limiting |
-| `generation/rig/edit.mjs` & `edit-planner-prompt.md` | **Step 3 Surgical Editing** `EDIT_SCOPES` matrix, ID-keyed declarative patchers, `computeCausalDiff` (entities + 3D camera + audio envelopes), disk SHA-256 byte-locks, and Chrome pixel-preservation gate `verifySurgicalEdit` (`V-Edit`) |
-| `generation/rig/engines/index.mjs` & `three-stage.mjs` | **L3 Multi-Engine** Engine adapter registry (`'svg'` / `'three'`), synchronous deterministic Three.js WebGL2 stage, view-space near-plane segment clipping, and live `THREE.Box3` → transparent SVG proxy (`data-c2v-scene-box3`, `data-c2v-raw-stage-box`) |
-| `generation/rig/wrappers.mjs`, `package.mjs`, `writer-prompt.md`, `three-writer-prompt.md` | **L3 Packaging & Prompts** Thin bindings, 2D SVG & 3D Three.js authoring specs, and unified `direction.json` (up to 10 SHA-256 hashes) |
-| `generation/rig/verify/v1-whitebox.mjs` | **V1-A / V1-Temporal / V1-B** Integrity, AST firewall, Chrome DOM & text invariants, unclamped frustum gate, live 3D & audio counterfactuals, unified 4×3 spatial-tile `verifyV1Temporal`, and V1-B rendered MP4 stereo verification |
-| `generation/rig/verify/v2-visual-pack.mjs` & `v2-audit-prompt.md` | **V2-AV** Leak-free dual-source evidence pack builder (1080p crops/overlays + 540p preview & neutral `focus_01..N.mp4` clips) and strict `av_guided` audit validator |
-| `generation/rig/verify/v3-repair.mjs` | **V3** Explicit-layer upstream escalation (`L2_relation`, `L2_audio`, camera frustum, audio counterfactual) and full-tree byte-locked L3 repair gate |
-| `generation/rig/*.test.mjs` & `verify/*.test.mjs` | Positive & adversarial regression suites (88 tests covering 2D/3D math, C¹ velocity inheritance, Chrome WebGL2, Kokoro/audio, V1-Temporal, V2-AV, V3 & Step 3 surgical edits) |
+| :--- | :--- |
+| `generation/v4/timeline-ledger.mjs` & `generation/v3/stn.mjs` | **v4.1 Axiom 1**: Elastic/fixed STN solver, shared `computeEffectiveOverlapFrames`, turn-versioned ledger, BS.1770 loudness, incremental TTS WAV cache |
+| `generation/v4/hot-inspector.mjs` & `three-hook-loader.cjs` | **v4.1 Axiom 2**: Zero-extra-render counterfactual graphic-over-text occlusion probe, Three.js WebGL2/`EffectComposer` blowout & frustum inspector, 3-invariant `proveEditLocality` |
+| `generation/v4/provenance-plugin.mjs`, `provenance-loader.cjs`, `package.mjs`, `runtime.mjs` | **v4.1 Axiom 3**: Build-time AST JSX source provenance (`data-c2v-src`), determinism firewall, SHA-256 content-hashed bundle cache |
+| `generation/v4/v2-v3-surgical.mjs`, `cli.mjs`, `prompts/` | **v4.1 Axiom 4**: Source-blind V2 evidence packer, provenance defect localizer (`v3-localize`), 10-check cryptographic `seal-final` receipt & `cost-ledger.json` |
+| `generation/v4/v4.test.mjs` | **v4.1 Automated Suite**: 15 positive & adversarial E2E/unit tests (incl. Three.js offscreen postprocess, locality, tampering rejection) |
+| `generation/v3/` | **v3 Contract & STN Substrate**: Shared STN solver, contract helpers, and v3 regression tests (`v3.test.mjs`) |
+| `generation/rig/` | **v2 Declarative Rig Engine**: Unified $\mathbb{R}^3 \times SO(3)$ L1/L2/L3 relation solver, Kokoro ONNX TTS/audio mixer, V1-Temporal/V2-AV, and `V-Edit` |
 | `src/`, `src/ffbin.mjs`, `bin/c2v.mjs`, `tests/` | Core Remotion runtime, isolated `ffmpeg`/`ffprobe` resolver, contract/clock checker, lossless-PNG renderer, and 94 unit tests |
-| `scripts/relation-probe/binding/` | Unmodified DOM identity scanner (`scanBindings`) and inline `@id.part` protocol shared across 2D and 3D |
-| `docs/method-overview.md` | Complete unified methodology specification, theoretical boundaries, and verification ledger |
+| `docs/v4.1-architecture.md` & `docs/method-overview.md` | Full v4.1 architecture & verification record, plus historical v2 rig methodology specification |
 
 ---
 
@@ -104,51 +78,35 @@ Requirements: **Node.js >= 22**, desktop **Chrome / Chromium** (set `C2V_CHROME`
 ```bash
 npm ci --no-audit --no-fund
 
-# 1. Core contract, clock & renderer unit tests (94 tests)
-npm test
+# v4.1 End-to-End & Adversarial Suite (15 tests: STN, provenance, graphic occlusion, 3D hook, locality, cryptographic seal)
+npm run test:v4
 
-# 2. L1 Director Storyboard, L2 Relation Solver (incl. C1 velocity inheritance), Packaging & Binding tests
-npm run test:generation
+# v3 STN & Contract Suite
+npm run test:v3
 
-# 3. Step 3 Scope-Locked Surgical Programmatic Editing & Chrome 0.000 MAD preservation tests (4 tests)
-npm run test:edit
-
-# 4. Bidirectional audio binding, offline mixdown, V1-A/V1-B & Kokoro TTS tests (16 tests)
-npm run test:audio
-
-# 5. Multi-engine Three.js WebGL2 + unified R^3 x SO(3) 3D relation & frustum tests (7 tests)
-npm run test:three
-
-# 6. Unified V1-Temporal spatial-tile continuity, V2-AV clips & V3 routing tests (3 tests)
-npm run test:temporal
-
-# 7. Live headless Chrome V1 whitebox counterfactuals, V2 pack & V3 gated repair (13 tests)
-npm run test:verify
-
-# Run everything (182+ tests)
+# Core & v2 Rig Suites (core, generation, edit, audio, three, temporal, verify)
 npm run test:all
 ```
 
-### Key Module Entry Points
+### v4.1 CLI Subcommands (`generation/v4/cli.mjs`)
 
-```js
-import { storyboardRequest, rigPlanRequest, sceneRequest, checkStoryboardForRequest } from './generation/rig/storyboard.mjs';
-import { compileRig, diagnoseRig } from './generation/rig/compile.mjs';
-import { resolveAudioManifest } from './generation/rig/audio-assets.mjs';
-import { bindAudioEvents, deriveAudioPlan, compileAudioPlan, mixAudioPlan } from './generation/rig/audio.mjs';
-import { EDIT_SCOPES, inspectProjectForEdit, computeCausalDiff, applySurgicalEdit, verifySurgicalEdit } from './generation/rig/edit.mjs';
-import { rigProjectFiles } from './generation/rig/package.mjs';
-import { runV1Verification, verifyV1Temporal, verifyV1RenderedAudio } from './generation/rig/verify/v1-whitebox.mjs';
-import { buildV2EvidencePack, validateVisualAudit } from './generation/rig/verify/v2-visual-pack.mjs';
-import { prepareL3RepairPacket, applyAndGateL3Edit } from './generation/rig/verify/v3-repair.mjs';
+```bash
+node generation/v4/cli.mjs compile-plan   --plan plan.json --out work/
+node generation/v4/cli.mjs package        --plan work/compiled-plan.json --src scenes/ --out project/
+node generation/v4/cli.mjs inspect-stills --project project/ --frames 0,90,180 --out work/stills/
+node generation/v4/cli.mjs v1-engine      --project project/ --out work/v1-report.json
+node generation/v4/cli.mjs v2-pack        --project project/ --v1 work/v1-report.json --out work/v2_pack/
+node generation/v4/cli.mjs v3-localize    --v1 work/v1-report.json --audit work/v2-audit.json --out work/v3-loc.json
+node generation/v4/cli.mjs patch-turn     --prev work/turn1/ --patch patch.json --out work/turn2/
+node generation/v4/cli.mjs prove-locality --prev prev_project/ --next next_project/ --edited beat_id --out locality.json
+node generation/v4/cli.mjs seal-final     --project project/ --v1 work/v1-report.json --audit work/v2-audit.json --out final.mp4
 ```
 
 ---
 
 ## Scope & Current Limitations
 
-- **Current Scope**: 2D vector animation (`engine: "svg"`) and 3D rigid-body/mechanical/scientific PBR scenes (`engine: "three"`) with synchronized offline neural TTS/SFX/BGM, verified end-to-end via whitebox 3D/audio counterfactuals, spatial-tile temporal continuity, dual-source audiovisual blind audit, and scope-locked surgical programmatic editing.
-- **Not Yet Covered**:
-  - Non-rigid fluid/cloth/smoke simulation, arbitrary rotated polygon OBB collisions (current `on_contact` / `span` use 3D AABBs), and general >2-segment 6-DOF wrist orientation IK (`vertical3d` solves 3-DOF turret + vertical 2-link IK);
-  - Photorealistic pixel-diffusion video generation and multi-speaker phoneme-level lip-sync;
-  - Automatic 3D-to-2D HUD safe-zone collision checking (current `V1_DOM_TEXT_OCCLUDED` checks SVG-to-SVG occlusion only) and semantic motion anomalies beyond signal-level rendering/stutter faults (handled by V2-AV multimodal audit rather than V1-Temporal).
+- **Verified Strengths**: Native React/SVG 2D & Three.js WebGL2 3D programmatic video generation, exact dual-layer A/B transitions, offline neural TTS/SFX/BGM with BS.1770 loudness control, deterministic graphic-over-text & 3D blowout white-box probes, AST source-line localization, cryptographic delivery sealing, and mathematically verified 3-invariant natural-language multi-turn editing (`Δdur = 0f`, `ΔnarLead = 0f`, `MAD = 0`).
+- **Known Limitations**:
+  - Stage-gated batch audit (`r0 → V2-Blind → V3-Surgical`) prioritizes structural hygiene and wall-clock efficiency over high-frequency visual/lighting iteration, leaving a small `2.5–3.0` point craft gap on ultra-dense painterly SVG (`FV_cat_and_coffee`) and 3D lighting fill balance (`VVB_W0063`) compared to multi-render exploratory loops.
+  - Non-rigid fluid/cloth physics, photorealistic diffusion synthesis, and phoneme-level multi-speaker lip-sync remain out of scope for pure programmatic rendering.

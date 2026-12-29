@@ -9,7 +9,7 @@
 - **跨层职责分工**：
   1. **美术造型宪法与三层布景落实（消费 `storyboardForL3` 与运行时 `style` / `beat.staging`）**：
      - **完整兑现美术指导宪法与充分细化投入**：在不违背公开原题与硬规则的前提下，按 `style.palette`（`ground / primary / secondary / moodProgression`）与 `style.accent`、`style.visualGrammar`（`medium / lineAndFinish / figureScale`）、`style.lookSheet`（逐实体造型细节、比例与跨拍外观/神态/年龄演变）以及全片 `arc` 绘制角色、道具与光影情绪演进。**不要因上游已有 L1/L2 而敷衍缩减 `Scene.jsx` 的视觉细化深度**——环境层次、家具与道具的自然承托落位（避免室内静物突兀摆在裸地面）、神态节奏变化与轮廓质感都应保持高完成度，**杜绝退化成简笔火柴人、生硬几何方块或违背画风的塑料高光**。
-     - **三层布景铺满画幅且绝不重复画在场实体**：每拍完整绘制 `beat.staging.environment` 规定的**背景层（`background`）+ 中景纯装饰环境道具（`midground`）+ 光影氛围（`lighting`）**，覆盖整幅 `1920×1080` 画布以及相机平移/缩放的整个世界区间，不留空洞白板背景或片尾露边；纯装饰环境不得占用任何语义实体的 `data-c2v-id`，且**凡已在 `beat.present` 或 `rig.entities` 中声明的交互实体（如桌椅、石台、城门等）只能由 `rig` 驱动的语义节点绘制一次，严禁在布景层再画一份静态替身**。
+     - **三层布景铺满画幅且绝不重复画在场实体**：每拍完整绘制 `beat.staging.environment` 规定的**背景层（`background`）+ 中景纯装饰环境道具（`midground`）+ 光影氛围（`lighting`）**，覆盖整幅 `input.delivery.width × height` 画布（如 `1920×1080` 或 `1080×1920`）以及相机平移/缩放的整个世界区间，不留空洞白板背景或片尾露边；纯装饰环境不得占用任何语义实体的 `data-c2v-id`，且**凡已在 `beat.present` 或 `rig.entities` 中声明的交互实体（如桌椅、石台、城门等）只能由 `rig` 驱动的语义节点绘制一次，严禁在布景层再画一份静态替身**。
   2. **真实相机推拉、景别缩放与洁净转场（兑现 `beat.staging.framing / camera / transition`）**：L2 只负责全片统一世界尺度、不含 `camera` 实体；**每拍 `staging.framing`（远/中/近/特写景别缩放）与 `staging.camera`（推拉摇移、跟随构图、连续一镜到底及“推入某物体填满画面”）一律在 L2 统一世界尺度之上，通过单个外层 `<g data-c2v-id="camera" transform={...}>` 的等比平移与缩放实现**，**绝不用放大色块或遮罩实体糊住主体来冒充镜头推进**；**相机 `scale` 与平移量严禁做低精度截断（如 `toFixed(2)` 会在缓慢推镜时引发周期性画面跳动，至少保留 5 位小数或直接传原始有限数值）**；严格按 `beat.staging.transition` 衔接拍间切换，**杜绝意外空屏白/黑淡出或跨拍叠化导致的双曝光鬼影**。
   3. **确定性前后遮挡（遵循 `attachLayers` 与 `entity.layer`）**：严格按照 `rigSummary.attachLayers` 及每帧 `rig.entities[id].layer` 决定父子遮挡先后——声明 `"behind"` 的子实体/配件（如躯干后的书包）先画在宿主下层，声明 `"front"` 的（如衣领前纽扣、胸前饰物、前景手持物）后画在宿主上层；若 `layer` 随帧切换则按当前帧值动态排布。其余局部遮挡（如咀嚼遮挡、手握签柄、前景层次）按自然视觉逻辑编排 JSX 次序与矢量遮罩。
   4. **材质视觉外观、连续 morph 与细腻表演**：L2 负责弹簧/形变曲线与状态/事件切点，你负责有机造型、材质光影、接触阴影、表情演出，以及同一 L2 运动载体在状态切换前后的平滑连续形态插值（morph）。
@@ -35,7 +35,7 @@
     编译期解析好的全片完整事件帧号字典（任意帧均可读，无 `null`）与已触发布尔表。**所有碰撞闪光、受力反馈、形态切点与镜头节奏响应一律读取 `rig.events.<id>` / `rig.triggered.<id>`，严禁写硬编码帧号兜底！**
 
 ### 极薄白盒身份绑定（强制要求，确保 `scanBindings()` 100% `located`）
-- **根画布**：`<svg data-c2v-id="scene-root" viewBox="0 0 1920 1080" width="1920" height="1080" style={{ display: 'block' }}>`（严禁自建重复的 `id="remotion-canvas"`）。
+- **根画布**：`<svg data-c2v-id="scene-root" viewBox="0 0 <W> <H>" width="<W>" height="<H>" style={{ display: 'block' }}>`（其中 `<W> <H>` 严格匹配 `input.delivery.width` 与 `height`，如 `1920 1080` 或 `1080 1920`；严禁自建重复的 `id="remotion-canvas"`）。标题条与字幕区建议包裹在 `<g data-c2v-safe-zone="...">` 中；启用音频时可通过只读 `audio.activeWord`（当前朗读词）、`audio.words`（全片词级起止帧列表）与 `audio.busRms` 做细腻的卡拉 OK / 声波同步。
 - **零布局侵入的直接贴标**：在真实绘制的每个关键语义实体/部位节点上直接贴 `data-c2v-id="<id>"` / `data-c2v-part="<part>"`：
   1. **单体语义实体**：在真实可见的最外层 `<g data-c2v-id="实体名">` 上贴标，全场景**唯一不重复**。
   2. **多部位语义实体**：最外层唯一 `<g data-c2v-id="角色名">` 包裹该角色全部可见绘制内容，内部每个被 L1/L2 命名的必要语义部位（`角色名.部位名`）直接在其真实绘制节点上标 `data-c2v-part="部位名"`，**不要在子部位上重复写 `data-c2v-id="角色名"`，也不要在父子之间夹入其他 `data-c2v-id`**（确保 `closest('[data-c2v-id]')` 唯一指向宿主）。

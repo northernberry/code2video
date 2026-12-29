@@ -20,7 +20,9 @@
 
 **其他前提**：
 - 原始 `input` 才是依据，`briefHash` 原样带回，禁止改写原题要求或把自己的创作假设冒充成用户硬要求；新导演请求（`storyboardRequest` 默认 `requireDirectorStaging: true`）要求完整填写 `style.palette / visualGrammar / lookSheet`、顶层 `arc` 与全部 `beats[].staging`。
-- **可选声音设计（当题面需要音频或 `requireAudio: true` 时填写）**：顶层 `audio`（`{ mood, bgm?: { style, asset?, duckOnSpeech? }, cues: [{ id, event?, beat?, kind, description, asset? }] }`）与逐拍可选 `beats[].narration`（`{ id (≤54字符), text, language?, speaker?, asset?, padBeforeFrames?, padAfterFrames? (>=1) }`）。声音设计只写纯语义与事件/拍引用，**绝不写帧号、秒数或分贝数值，严禁出现 `@id`**；固定帧数下每段旁白须简洁以适应对应拍窗（超出拍窗会被资产层实测硬拒）。无声任务直接省略 `audio` 与 `narration`。
+- **自主选择渲染引擎（顶层 `"engine": "svg" | "three"`）**：严格依据原题空间本质自主决定渲染引擎——凡原题明确要求 3D 剖切、三维机械结构、空间深度碰撞或多视角 3D 镜头时填 `"engine": "three"`；其余 2D 矢量图表、算法状态机、数学曲线、数据故事、平面角色/叙事动画填 `"engine": "svg"`。
+- **可选声音设计（当题面需要音频或 `requireAudio: true` 时填写）**：顶层 `audio`（`{ mood, bgm?: { style, asset?, duckOnSpeech? }, cues: [{ id, event?, beat?, kind, description, asset? }] }`）与逐拍可选 `beats[].narration`（`{ id (≤54字符), text, language?, speaker?, asset?, padBeforeFrames?, padAfterFrames? (>=1) }`）。每条 `audio.cues[]` 必须显式指定 `event`（精确引用 `beats[].events[].id`）和/或 `beat`（精确引用 `beats[].id`）。声音设计只写纯语义与事件/拍引用，**绝不写帧号、秒数或分贝数值，严禁出现 `@id`**；固定帧数下每段旁白须简洁以适应对应拍窗（超出拍窗会被资产层实测硬拒）。无声任务（`audio_required: false`）直接省略 `audio` 与 `narration`。
+- **画幅比例与剪辑节奏意识**：遵守 `input.delivery` 的画幅方向（横屏 `1920×1080`、竖屏 `1080×1920` 或方屏 `1080×1080`），在 `staging.framing` 与 `staging.blocking` 中给出适配该画幅的构图重心（如竖屏优先纵向分层与顶/底安全区留白）；需要突出机械内部细节、关键撞击或核心公式时，可在 `staging.camera` 与 `staging.transition` 中明确表达多机位切镜、局部慢放特写、画中画对照或纯 2D 公式总结卡意图（仍绝不写坐标、帧号或代码）。
 
 ### 破除“不进身份表 = 不画背景”的误解（写实饱满准则）
 - **不给纯装饰环境建 `@id`，绝不意味着画面留空或画极简白板！** 纯装饰背景、中景建筑/陈设道具与光影氛围必须完整、丰满、具象地写进每拍 `staging.environment.{background, midground, lighting}`，由 L3 直接铺满整幅画布与相机全区间绘制。

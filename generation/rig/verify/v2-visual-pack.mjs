@@ -341,7 +341,7 @@ export function sliceV2AudiovisualClips(
   direction,
   compiled,
   outDir,
-  { temporalReport = null, maxBeatClipSec = 6.5, clipWidth = 960, clipHeight = 540 } = {}
+  { temporalReport = null, maxBeatClipSec = 6.5, clipWidth = null, clipHeight = null } = {}
 ) {
   const absMedia = resolve(mediaPath);
   if (!existsSync(absMedia)) {
@@ -349,7 +349,18 @@ export function sliceV2AudiovisualClips(
   }
   const probe = probeMedia(absMedia);
   const streams = Array.isArray(probe?.streams) ? probe.streams : [];
+  const videoStream = streams.find(s => s.codec_type === 'video');
   const hasAudio = streams.some(s => s.codec_type === 'audio');
+  const srcW = Number(videoStream?.width || direction?.brief?.delivery?.width || 1920);
+  const srcH = Number(videoStream?.height || direction?.brief?.delivery?.height || 1080);
+  let targetW = clipWidth;
+  let targetH = clipHeight;
+  if (!Number.isFinite(targetW) || !Number.isFinite(targetH)) {
+    // Aspect-preserving half-res preview bounds (1920x1080 -> 960x540, 1080x1920 -> 540x960, 1080x1080 -> 540x540)
+    const scale = Math.min(960 / Math.max(srcW, srcH), 540 / Math.min(srcW, srcH), 1);
+    targetW = Math.max(64, Math.round((srcW * scale) / 2) * 2);
+    targetH = Math.max(64, Math.round((srcH * scale) / 2) * 2);
+  }
   const fps = compiled?.fps ?? direction?.brief?.delivery?.fps ?? 30;
   const totalFrames = compiled?.frames ?? direction?.brief?.delivery?.frame_count ?? 1;
   const totalSec = totalFrames / fps;
@@ -456,7 +467,7 @@ export function sliceV2AudiovisualClips(
       '-t',
       durSec.toFixed(4),
       '-vf',
-      `scale=${clipWidth}:${clipHeight}`,
+      `scale=${targetW}:${targetH}`,
       '-c:v',
       'libx264',
       '-crf',
@@ -493,7 +504,7 @@ export function buildV2AudiovisualPackFromMedia(
   projectDir,
   mediaPath,
   outDir,
-  { temporalReport = null, maxBeatClipSec = 6.5, clipWidth = 960, clipHeight = 540 } = {}
+  { temporalReport = null, maxBeatClipSec = 6.5, clipWidth = null, clipHeight = null } = {}
 ) {
   const direction = readJSON(join(projectDir, 'direction.json'));
   const compiled = compileRig(direction.rigPlan);
@@ -844,6 +855,7 @@ export async function buildV2EvidencePack(
             fps: clock.fps,
             declaredFrames: temporalCtx.declaredFrames,
             declaredEventFrames: temporalCtx.declaredEventFrames,
+            declaredFreezeRanges: temporalCtx.declaredFreezeRanges,
             dynamicAvEvents: temporalCtx.dynamicAvEvents,
           });
         }

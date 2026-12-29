@@ -147,6 +147,30 @@ export function rigProjectFiles(brief, storyboard, rigPlan, sceneCode, options =
     };
   }
 
+  // Optional preloaded 3D GLB binary assets declared in rigPlan.assets (trusted runtime preload, SHA-256 verified)
+  let glbManifest = null;
+  if (Array.isArray(rigPlan?.assets) && rigPlan.assets.length > 0) {
+    const glbBuffers = opts.glbBuffers ?? {};
+    const frozenPaths = new Set((brief.assets ?? []).map(a => a.path));
+    if (!generatedAssets) generatedAssets = {};
+    glbManifest = {};
+    for (const a of rigPlan.assets) {
+      const publicPath = a.path.startsWith('public/') ? a.path : `public/${a.path}`;
+      const relPath = a.path.startsWith('public/') ? a.path.slice(7) : a.path;
+      const buf = glbBuffers[a.id] ?? glbBuffers[relPath] ?? glbBuffers[publicPath];
+      if (!Buffer.isBuffer(buf)) {
+        throw pkgError('C2V_GLB_BUFFER_MISSING', `Missing binary buffer for GLB asset "${a.id}" (${relPath})`);
+      }
+      if (frozenPaths.has(relPath) || frozenPaths.has(publicPath)) {
+        throw pkgError('C2V_GLB_ASSET_COLLISION', `GLB asset "${a.id}" collides with frozen brief.assets: ${relPath}`);
+      }
+      const sha = digest(buf);
+      generatedAssets[publicPath] = buf;
+      glbManifest[a.id] = { id: a.id, path: relPath, publicPath, bytes: buf.length, sha256: sha };
+    }
+    hashes.glbAssets = digest(JSON.stringify(glbManifest));
+  }
+
   const direction = {
     version: 'rig-direction-v1',
     ...(engine !== DEFAULT_ENGINE ? { engine } : {}),
@@ -154,12 +178,25 @@ export function rigProjectFiles(brief, storyboard, rigPlan, sceneCode, options =
     storyboard,
     rigPlan,
     ...(audioSection ?? {}),
+    ...(glbManifest ? { glbManifest } : {}),
     hashes,
     compiledEvents: {
       receiptOnly: true,
       note: 'Receipt only — verifier must independently recompute events from rigPlan and compiler.',
       events: { ...compiled.events },
     },
+    ...(compiled.hasEditorial
+      ? {
+          editorialReceipt: {
+            receiptOnly: true,
+            worldFrames: compiled.worldFrames,
+            editFrames: compiled.frames,
+            cutFrames: [...compiled.editorial.cutFrames],
+            freezeRanges: compiled.editorial.freezeRanges.map(r => [...r]),
+            worldEvents: { ...compiled.worldEvents },
+          },
+        }
+      : {}),
   };
 
   const spec = { id: 'FirstDraft', width, height, fps, durationInFrames: frames };
@@ -183,6 +220,23 @@ export function rigProjectFiles(brief, storyboard, rigPlan, sceneCode, options =
   } else {
     // Inline mix source & compact audio envelope directly as immutable literals inside entry.jsx
     // (cannot be mutated by Scene.jsx importing shared direction.json).
+    const schedById = new Map((opts.audioManifest?.narrationSchedule ?? []).map(n => [n.id, n]));
+    const wordSpans = [];
+    for (const c of compiledAudio.clips) {
+      if (c.bus !== 'narration') continue;
+      const sched = schedById.get(c.cueId);
+      if (!Array.isArray(sched?.words) || sched.words.length === 0) continue;
+      const shift = c.masterIn - (sched.masterIn ?? c.masterIn);
+      for (const w of sched.words) {
+        wordSpans.push({
+          cueId: c.cueId,
+          index: w.index,
+          text: w.text,
+          startFrame: w.startFrame + shift,
+          endFrame: w.endFrame + shift,
+        });
+      }
+    }
     const inlineAudioMeta = {
       mixSrc: audioMix.mixRelPath,
       frames,
@@ -193,6 +247,7 @@ export function rigProjectFiles(brief, storyboard, rigPlan, sceneCode, options =
         masterIn: c.masterIn,
         masterOut: c.masterOut,
       })),
+      ...(wordSpans.length ? { words: wordSpans } : {}),
       envelopeBase64: audioMix.envelopeBase64,
     };
     entry =
@@ -220,11 +275,19 @@ export function rigProjectFiles(brief, storyboard, rigPlan, sceneCode, options =
       '      if (c.bus === "narration") speaking = true;\n' +
       '    }\n' +
       '  }\n' +
+      '  let activeWord = null;\n' +
+      '  if (Array.isArray(AUDIO_META.words)) {\n' +
+      '    for (const w of AUDIO_META.words) {\n' +
+      '      if (f >= w.startFrame && f < w.endFrame) { activeWord = w; break; }\n' +
+      '    }\n' +
+      '  }\n' +
       '  return Object.freeze({\n' +
       '    rms: d(0),\n' +
       '    busRms: Object.freeze({ narration: d(1), sfx: d(2), bgm: d(3) }),\n' +
       '    speaking,\n' +
       '    activeCues: Object.freeze(activeCues),\n' +
+      '    activeWord,\n' +
+      '    words: AUDIO_META.words ?? Object.freeze([]),\n' +
       '    events: AUDIO_META.events,\n' +
       '  });\n' +
       '}\n' +

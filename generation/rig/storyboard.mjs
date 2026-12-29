@@ -13,6 +13,7 @@ import { isReferenceId } from '../plan.mjs';
 import { mentions } from '../../scripts/relation-probe/binding/protocol.mjs';
 import { summarizeRigForWriter } from './audit.mjs';
 import { compileRig } from './compile.mjs';
+import { expectedAudioAnchorEvents } from './audio.mjs';
 import { DEFAULT_ENGINE, SUPPORTED_ENGINES, getEngineAdapter, resolveEngine } from './engines/index.mjs';
 
 const text = { type: 'string', pattern: '\\S' };
@@ -221,6 +222,7 @@ export function storyboardRequest(brief, options = {}) {
   }
   const briefHash = digest(JSON.stringify(input));
   const fieldGuide = {
+    engine: '自主选择渲染引擎："three"（三维机械剖切、真实空间深度/多视角三维几何演示）或 "svg"（二维图表、算法状态机、数学推导、平面数据故事与二维角色动画）；严禁依赖外部提示，严格根据原题空间本质自主决定。',
     known: 'analysis.known 的原文条目 ID；scope !== "global" 的每条原句至少被一段引用；scope: "global" 仅用于全局性约束并单列复核。',
     rules: '只引用任务方 requirements 的 ID，不能新增；当 requirements 非空时每条规则至少被一段引用，为空时每段 rules 必须留空。本次任务方规则 ID：' +
       JSON.stringify((input.requirements ?? []).map(r => r.id)) + '。',
@@ -2185,6 +2187,7 @@ export function rigPlanRequest(brief, storyboard, options = {}) {
         fps: opts.audioManifest.fps,
         frames: opts.audioManifest.frames,
         narrationSchedule: opts.audioManifest.narrationSchedule,
+        audioAnchors: expectedAudioAnchorEvents(opts.audioManifest),
       },
     } : {}),
     instructions,
