@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-// Code2Video v5 Unified CLI — Spatiotemporal Compiler & AI-Native Verification Entry Point
+// Code2Video v5.2 Unified CLI — Spatiotemporal Compiler & AI-Native Verification Entry Point
 // Commands:
-//   verify-video         --mp4 <path> [--stems <manifest>] [--cuts <s1,s2>] [--brief <file>] [--out <dir>]
+//   verify-video         --mp4 <path> [--stems <manifest>] [--cuts <s1,s2>] [--brief <file>] [--lookdev-report <json>] [--enforce-anchor] [--out <dir>]
 //   verify-project       --project <dir> --mp4 <path> [--stems <manifest>] [--stride <n>] [--out <dir>]
 //   verify-locality      --prev <mp4> --next <mp4> --spec <json> [--out <file>]
+//   inspect-frame        --mp4 <path> --time <sec> [--crop x0,y0,x1,y1] [--zoom 2] --out <png>
+//   inspect-burst        --mp4 <path> --start <sec> --end <sec> [--fps 6] --out <dir>
 //   diffusion-check      --cache <dir> --spec <json>
 //   diffusion-register   --cache <dir> --spec <json> --image <path> [--id <logicalId>] [--extract-alpha <auto|green|magenta|white>] [--allow-text]
 //   diffusion-textfree   --image <path>
@@ -14,9 +16,11 @@ import { probeVideo } from './media-utils.mjs';
 import { analyzeTemporalSignal } from './temporal-signal.mjs';
 import { analyzeAudioMixFallback, analyzeAudioStems, loadStemsFromManifest } from './audio-signal.mjs';
 import { scanProjectGeometryStl } from './geometry-stl.mjs';
+import { scanVideoTextContrast } from './text-contrast.mjs';
 import { normalizeEngine, runEngineSpecificChecks } from './engine-adapters.mjs';
 import { proveMultiTurnLocality } from './locality-proof.mjs';
 import { buildStage2BlindPack, evaluateLexicographicGate, selectHighRiskWindows } from './v2-blind-pack.mjs';
+import { inspectBurst, inspectFrame } from './v2-inspect-tool.mjs';
 import { checkImageTextLeak, closeOcrWorker, prepareDiffusionRequest, registerGeneratedAsset } from './diffusion-tool.mjs';
 
 function parseArgs(argv) {
@@ -44,9 +48,12 @@ export async function runVerifyPipeline({
   engine = 'auto',
   geometryIrPath = null,
   geometryIrPayload = null,
+  lookdevReportPath = null,
+  lookdevReportPayload = null,
   diffusionCachePath = null,
   floorY = null,
   strictEngineChecks = false,
+  enforceSourceAnchor = undefined,
   stemsManifestPath = null,
   declaredCutSecs = [],
   clipSeams = [],
@@ -99,12 +106,19 @@ export async function runVerifyPipeline({
     });
   }
 
+  // 3B. Deterministic text-vs-rendered-background WCAG 2.1 luminance contrast scan
+  const textContrast = geometry?.textSamples?.length
+    ? scanVideoTextContrast({ mp4Path, geometry })
+    : { status: 'skipped_no_geometry_scan', framesChecked: 0, defects: [], summary: { defectCount: 0, majorCount: 0, minorCount: 0 } };
+
   // 4. Engine-specific adapter checks dispatched cleanly via `--engine`
   const engineChecks = runEngineSpecificChecks({
     engine: requestedEngine,
     geometry,
     geometryIrPath,
     geometryIrPayload,
+    lookdevReportPath,
+    lookdevReportPayload,
     diffusionCachePath,
     floorY,
     strictEngineChecks,
@@ -114,6 +128,7 @@ export async function runVerifyPipeline({
     temporal,
     audio,
     geometry,
+    textContrast,
     engineChecks,
     durationSec: meta.durationSec,
     topK: 3,
@@ -131,7 +146,7 @@ export async function runVerifyPipeline({
   }
 
   const stage1 = {
-    version: 'c2v-v5-stage1-v2',
+    version: 'c2v-v5.2-stage1-v3',
     engine: engineChecks.detectedEngine,
     requestedEngine,
     elapsedMs: Date.now() - t0,
@@ -139,12 +154,16 @@ export async function runVerifyPipeline({
     temporal,
     audio,
     geometry,
+    textContrast,
     engineChecks,
     highRiskWindows,
     blindPackManifest: blindPack?.manifestPath || null,
   };
 
-  const gate = evaluateLexicographicGate(stage1, stage2Audit);
+  const gate = evaluateLexicographicGate(stage1, stage2Audit, {
+    briefText,
+    enforceSourceAnchor,
+  });
   const report = { ...stage1, gate };
 
   if (outDir) {
@@ -195,9 +214,11 @@ async function main() {
       projectDir,
       engine: flags.engine || 'auto',
       geometryIrPath: flags['geometry-ir'] ? resolve(flags['geometry-ir']) : null,
+      lookdevReportPath: flags['lookdev-report'] ? resolve(flags['lookdev-report']) : null,
       diffusionCachePath: flags['diffusion-cache'] ? resolve(flags['diffusion-cache']) : null,
       floorY: flags['floor-y'] !== undefined ? Number(flags['floor-y']) : null,
       strictEngineChecks: Boolean(flags['strict-engine']),
+      enforceSourceAnchor: flags['enforce-anchor'] ? true : undefined,
       stemsManifestPath,
       declaredCutSecs,
       clipSeams,
@@ -220,6 +241,7 @@ async function main() {
       temporalDefects: report.temporal.defects,
       audioDefects: report.audio.defects,
       geometryDefects: report.geometry?.defects || [],
+      textContrastDefects: report.textContrast?.defects || [],
       engineDefects: report.engineChecks?.defects || [],
       highRiskWindows: report.highRiskWindows,
       blindPackManifest: report.blindPackManifest,
@@ -245,6 +267,31 @@ async function main() {
     if (flags.out) writeFileSync(resolve(flags.out), JSON.stringify(res, null, 2), 'utf8');
     console.log(JSON.stringify(res, null, 2));
     process.exit(res.passed ? 0 : 1);
+  }
+
+  if (cmd === 'inspect-frame') {
+    const cropBox = flags.crop ? String(flags.crop).split(',').map(Number) : null;
+    const res = inspectFrame({
+      mp4Path: requireFlag('mp4'),
+      timeSec: Number(flags.time ?? 0),
+      cropBox,
+      zoom: flags.zoom ? Number(flags.zoom) : 2,
+      outPath: requireFlag('out'),
+    });
+    console.log(JSON.stringify(res, null, 2));
+    process.exit(0);
+  }
+
+  if (cmd === 'inspect-burst') {
+    const res = inspectBurst({
+      mp4Path: requireFlag('mp4'),
+      startSec: Number(flags.start ?? 0),
+      endSec: flags.end !== undefined ? Number(flags.end) : undefined,
+      fps: flags.fps ? Number(flags.fps) : 6,
+      outDir: requireFlag('out'),
+    });
+    console.log(JSON.stringify(res, null, 2));
+    process.exit(0);
   }
 
   if (cmd === 'diffusion-check') {

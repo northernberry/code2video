@@ -466,6 +466,13 @@ async function extractBrowserGeometryFrame(page, frame, fps, width, height) {
       return (Math.max(0, x1 - x0) * Math.max(0, y1 - y0)) / origArea < 0.25;
     };
 
+    const parseRgb = (colorStr) => {
+      if (!colorStr || colorStr === 'none' || colorStr === 'transparent') return null;
+      const m = String(colorStr).match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i);
+      if (!m) return null;
+      return [Math.round(parseFloat(m[1])), Math.round(parseFloat(m[2])), Math.round(parseFloat(m[3]))];
+    };
+
     const texts = [];
     const seenTextNodes = new Set();
 
@@ -479,9 +486,12 @@ async function extractBrowserGeometryFrame(page, frame, fps, width, height) {
       if (r.width < 2 || r.height < 2) continue;
       const box = toRelBox(r);
       if (isClippedOut(el, box)) continue;
+      const cs = getComputedStyle(el);
       texts.push({
         text: txt.slice(0, 60),
         box,
+        fgRgb: parseRgb(cs.fill) || parseRgb(cs.color),
+        fontSizePx: +(parseFloat(cs.fontSize || '16') || 16).toFixed(1),
         zIndex: getZ(el),
         layerId: getTransitionLayerId(el),
         groupId: el.parentElement?.getAttribute('data-c2v-text-group') || null,
@@ -504,12 +514,17 @@ async function extractBrowserGeometryFrame(page, frame, fps, width, height) {
       const grpId = `html_${parent.tagName}_${Math.round(parent.getBoundingClientRect().top)}_${Math.round(parent.getBoundingClientRect().left)}`;
       const layerId = getTransitionLayerId(parent);
       const pZ = getZ(parent);
+      const pcs = getComputedStyle(parent);
+      const fgRgb = parseRgb(pcs.color);
+      const fontSizePx = +(parseFloat(pcs.fontSize || '16') || 16).toFixed(1);
       for (const r of rects) {
         const box = toRelBox(r);
         if (isClippedOut(parent, box)) continue;
         texts.push({
           text: txt.slice(0, 60),
           box,
+          fgRgb,
+          fontSizePx,
           zIndex: pZ,
           layerId,
           groupId: grpId,
@@ -915,6 +930,7 @@ export async function scanProjectGeometryStl(projectDir, options = {}) {
     const { totalFrames, fps, width, height, page, seekFrame } = session;
     const coarseStride = options.stride ?? (totalFrames <= 300 ? 1 : 2);
     const evaluatedFrames = new Map();
+    const textSamplePool = [];
     const telemetry = {
       threeActiveFrames: 0,
       threeMaxMeshes: 0,
@@ -931,6 +947,9 @@ export async function scanProjectGeometryStl(projectDir, options = {}) {
       });
       await seekFrame(f);
       const snap = await extractBrowserGeometryFrame(page, f, fps, width, height);
+      if (snap.texts.length > 0) {
+        textSamplePool.push({ frame: f, timeSec: snap.timeSec, texts: snap.texts });
+      }
       if (snap.three?.active) {
         telemetry.threeActiveFrames++;
         telemetry.threeMaxMeshes = Math.max(telemetry.threeMaxMeshes, snap.three.meshCount || 0);
@@ -969,6 +988,11 @@ export async function scanProjectGeometryStl(projectDir, options = {}) {
     const ordered = [...evaluatedFrames.values()].sort((a, b) => a.frame - b.frame);
     const agg = aggregateGeometryTimeline(ordered, { ...options, coarseStride });
 
+    // Retain up to 16 evenly spaced frames carrying DOM/SVG texts for pixel-level WCAG contrast audit
+    textSamplePool.sort((a, b) => a.frame - b.frame);
+    const sampleStride = Math.max(1, Math.ceil(textSamplePool.length / 16));
+    const textSamples = textSamplePool.filter((_, idx) => idx % sampleStride === 0).slice(0, 16);
+
     return {
       projectDir: session.projectDir,
       compositionId: session.compositionId,
@@ -979,6 +1003,7 @@ export async function scanProjectGeometryStl(projectDir, options = {}) {
       framesEvaluated: evaluatedFrames.size,
       pageErrors: session.pageErrors,
       telemetry,
+      textSamples,
       defects: agg.defects,
       summary: agg.summary,
     };

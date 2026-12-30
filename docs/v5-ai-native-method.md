@@ -183,6 +183,27 @@ flowchart LR
    - `svg`：全节点 DOM + SVG 路径白盒扫描、`SVG_NAN_ATTRIBUTE`、纯 SVG 意外挂载不透明画布告警；
    - `canvas_glsl`：收集前端 `window.__C2V_SCENE_IR__` 主体包围盒 + WebGL 着色器编译/运行期错误拦截（`ENGINE_WEBGL_SHADER_ERROR`）+ 未上报 IR 显式边界告警；
    - `three`：零侵入拦截 `WebGLRenderer.render`（`hookThree`），自动把可见 3D Mesh 八角点投影到屏幕坐标并提取世界纵轴边界，直接喂入统一 `SceneGeometryIR` 检视锥裁切与穿地；
-   - `blender`：**光追前置空跑门禁**（`generation/v5/blender_ir_probe.py`）——直接兼容标准 `.blend` 工程与原生 `bpy` 关键帧脚本（`scene.frame_set(f)`），渲染前零像素光追空跑全部帧 `world_to_camera_view`，提前拦下机位裁切与穿地，并执行 Blender 独有静态网格检查（`BLENDER_PILLOW_SHADING_RISK` 光滑法线枕头化、`BLENDER_UNASSIGNED_MATERIAL` 缺材质、`BLENDER_CAMERA_CLIP_RANGE` 裁剪面越界）；
+   - `blender`：**光追前置空跑门禁**（`generation/v5/blender_ir_probe.py`）——直接兼容标准 `.blend` 工程与原生 `bpy` 关键帧脚本（`scene.frame_set(f)`），渲染前零像素光追空跑全部帧 `world_to_camera_view`，提前拦下机位裁切与穿地，并执行 Blender 独有静态网格检查（`BLENDER_PILLOW_SHADING_RISK` 光滑法线枕头化、`BLENDER_UNASSIGNED_MATERIAL` 缺材质、`BLENDER_CAMERA_CLIP_RANGE` 裁剪面越界）；配合 **L1.5 稀疏全质 Look-Dev 探针**（`generation/v5/blender_lookdev_probe.py`，仅抽渲 3–5 帧满配 Cycles 静帧，耗时约 6–15 秒，提前拦截死黑金属/过曝/空白帧）；
    - `diffusion_hybrid`：直接审计 `diffusion-tool.mjs` 生成的 `asset-cache.json`（`byAssetKey`）中的 OCR 无字门禁（`ocrReport`）与 L2 RGBA 抠图纯度（`alphaMetrics`，支持闭合纯绿幕空洞清理）。
+
+---
+
+## 七、v5.2 极简收敛定型（冻结前最终增量，经 Neon / Carbon 双盲审收敛）
+
+吸纳独立双评审（Neon / Carbon）关于反过拟合、Bitter Lesson 与 Sim-to-Final Gap 的批判后，v5.2 **明确砍掉**私有物理/鸟群求解器、7 工具自由多轮审片 Agent、独立盲出题 LLM、像素差分 A/B 图，并暂缓 L4 视频扩散；仅保留以下 **4 项极薄、高确定性、零模板耦合的增量**并随即冻结验证器代码进入未见测试集评测：
+
+1. **确定性轨迹预烘焙器（`generation/v5/primitives/bake-sim.mjs`）**：不造私有物理引擎，鼓励 Agent 直接调用社区标准物理/噪声库（如 `matter-js`、`rapier`、`d3-force`、`simplex-noise`、Blender 原生 Boids）；仅提供带固定种子 PRNG（Mulberry32）的 `bakeSimulation()` 与 `createMemoizedBake()`，一次性从第 0 帧递推冻结整条轨迹供 Remotion 并行乱序帧 $O(1)$ 零漂移读取。
+2. **L1.5 稀疏全质 Look-Dev 门禁（`generation/v5/blender_lookdev_probe.py`）**：在 L0 零像素投影与 L2 全量 300 帧 Cycles 光追之间插入 3–5 帧 100% 满配静帧快探（6–15 秒），直接计算像素亮度分布并拦截 `LOOKDEV_CRUSHED_DARK`、`LOOKDEV_CLIPPED_HIGHLIGHT` 与 `LOOKDEV_FLAT_FRAME`。
+3. **文字-渲染底图真实像素对比度硬算子（`generation/v5/text-contrast.mjs`）**：在第一层基于 WCAG 2.1 相对亮度直接采样成片 MP4 的字框像素，计算框内笔画/底色对比度与声明前景色对比度，零 VLM 成本捕获“几何不撞线但高光/阴影吞没文字”的跨引擎盲区（`STL_TEXT_LOW_CONTRAST`）。
+4. **高信噪比 Stage-2 盲审包 + 封顶 2 工具追查 + `sourceAnchor` 自动降级（`v2-blind-pack.mjs`、`v2-inspect-tool.mjs`）**：全片代理升级至 720p 并自动生成 4 张原生分辨率关键静帧与拼图；仅开放 `inspect_frame(crop, zoom)` 与 `inspect_burst(<=2.5s)` 且硬封顶 `<=2` 轮 / `<=3` 次调用；Stage-2 任何 `critical/major` 缺陷须携带 `sourceAnchor`（`explicit_brief` 逐字原话校验或 4 条固定通用底线），无依据的个人审美挑刺由 `evaluateLexicographicGate` 确定性降级为 `minor`。
+
+### 冻结代码后的核心研究评测协议（Held-Out Compute-Matched Ablation）
+- **严禁看测试集改规则**：验证器代码在启动盲测前冻结（Commit 锁定），不在测试集上追加任何单题正则或豁免。
+- **跨题材未见集（$N = 24\text{–}30$ 题）**：覆盖精密图解、3D 机构/空间、高美术叙事、多实体物理动效、以及多轮局部改稿 5 类，同时评估前沿模型与轻量模型底座。
+- **严格等算力四臂消融（相同底座、相同渲染引擎与工具、相同迭代预算 $K=3$）**：
+  - `Arm 0`：Open-Loop / Best-of-$K$；
+  - `Arm 1`：Naive VLM Self-Refine（无 Stage-1 确定性编译与局部性门禁）；
+  - `Arm 2`：Stage-1 $L_\infty$ 确定性编译器 Only；
+  - `Arm 3`：Full `v5.2` 非对称闭环（Stage-1 编译 + 高清盲审 + `sourceAnchor` 门禁）。
+- **核心口径**：人工双盲成对胜率、逐帧核验硬伤逃逸率、多轮非编辑区像素漂移 MAD、单位合格成片耗时与成本。
 

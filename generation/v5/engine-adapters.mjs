@@ -56,6 +56,7 @@ export function getEngineProfile(engine) {
       'blender_pillow_shading_normal_check',
       'blender_unassigned_material_check',
       'blender_camera_clip_range_check',
+      'blender_l15_sparse_lookdev_photometry',
     ],
     diffusion_hybrid: ['diffusion_cache_integrity', 'diffusion_ocr_textfree_audit', 'diffusion_alpha_purity_audit'],
   };
@@ -121,6 +122,8 @@ export function runEngineSpecificChecks({
   geometry = null,
   geometryIrPath = null,
   geometryIrPayload = null,
+  lookdevReportPath = null,
+  lookdevReportPayload = null,
   diffusionCachePath = null,
   floorY = null,
   strictEngineChecks = false,
@@ -225,12 +228,26 @@ export function runEngineSpecificChecks({
         code: 'ENGINE_BLENDER_IR_MISSING',
         severity: strictEngineChecks ? 'major' : 'minor',
         message:
-          'Declared engine="blender" without --geometry-ir pre-render projection dump; run blender_ir_probe.py to enable 0.5s pre-render frustum/normal checks.',
+          'Declared engine="blender" without --geometry-ir pre-render projection dump; run blender_ir_probe.py to enable pre-render frustum/normal checks.',
       });
     } else {
       const bRes = evaluateBlenderDiagnostics(irData, { floorY });
       offlineGeometry = bRes.irGeometry;
       defects.push(...bRes.defects);
+    }
+    let lookdevData = lookdevReportPayload;
+    if (!lookdevData && lookdevReportPath && existsSync(resolve(lookdevReportPath))) {
+      lookdevData = JSON.parse(readFileSync(resolve(lookdevReportPath), 'utf8'));
+    }
+    if (lookdevData && Array.isArray(lookdevData.defects)) {
+      for (const d of lookdevData.defects) {
+        defects.push({
+          ...d,
+          worstFrame: d.worstFrame ?? d.frame ?? null,
+          worstTimeSec: d.worstTimeSec ?? d.timeSec ?? null,
+        });
+      }
+      notes.push(`Blender L1.5 look-dev: checked ${lookdevData.stills?.length || 0} sparse full-quality keyframe(s).`);
     }
     notes.push('Blender adapter: checked pre-render 3D frustum projection, ground clearance, smooth-normal pillow shading, and materials.');
   }
