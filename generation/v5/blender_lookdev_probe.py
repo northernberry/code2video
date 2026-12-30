@@ -56,51 +56,68 @@ def select_sparse_frames(f_start, f_end, num_frames=4, explicit_list=None):
 
 def analyze_rendered_png_photometry(png_path):
     """
-    Pure Blender pixel buffer photometry check (zero PIL/numpy dependency).
-    Samples up to ~32k evenly strided pixels for fast exact percentiles.
+    Pure Blender display-space (Non-Color sRGB bytes) pixel buffer photometry check
+    (zero PIL/numpy dependency). Respects film_transparent alpha masks so RGBA compositing
+    plates with transparent backgrounds are never falsely flagged as crushed black.
     """
     img = bpy.data.images.load(png_path, check_existing=False)
     try:
+        # Read exact display-encoded PNG values in [0..1] (avoid sRGB->SceneLinear gamma crush!)
+        try:
+            img.colorspace_settings.name = "Non-Color"
+        except Exception:
+            pass
         w, h = img.size[0], img.size[1]
         px = list(img.pixels)  # flat RGBA float [0..1]
         total_px = w * h
         stride = max(1, total_px // 32768)
-        lumas = []
+        all_lumas = []
+        opaque_lumas = []
         clipped_white = 0
         crushed_black = 0
+        opaque_sampled = 0
         sampled = 0
         for idx in range(0, total_px, stride):
             o = idx * 4
             r = max(0.0, min(1.0, px[o]))
             g = max(0.0, min(1.0, px[o + 1]))
             b = max(0.0, min(1.0, px[o + 2]))
+            a = max(0.0, min(1.0, px[o + 3]))
             luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) * 255.0
-            lumas.append(luma)
-            if r >= 0.985 and g >= 0.985 and b >= 0.985:
-                clipped_white += 1
-            if luma <= 8.0:
-                crushed_black += 1
+            all_lumas.append(luma)
+            if a > 0.05:
+                opaque_lumas.append(luma)
+                opaque_sampled += 1
+                if r >= 0.985 and g >= 0.985 and b >= 0.985:
+                    clipped_white += 1
+                if luma <= 8.0:
+                    crushed_black += 1
             sampled += 1
-        lumas.sort()
-        n = max(1, len(lumas))
+
+        opaque_ratio = opaque_sampled / max(1, sampled)
+        use_lumas = opaque_lumas if (opaque_ratio >= 0.03 and len(opaque_lumas) >= 32) else all_lumas
+        denom = max(1, opaque_sampled if use_lumas is opaque_lumas else sampled)
+        use_lumas.sort()
+        n = max(1, len(use_lumas))
 
         def pct(p):
             i = max(0, min(n - 1, int(round(p * (n - 1)))))
-            return round(lumas[i], 2)
+            return round(use_lumas[i], 2)
 
-        mean_luma = round(sum(lumas) / n, 2)
+        mean_luma = round(sum(use_lumas) / n, 2)
         p05 = pct(0.05)
         p10 = pct(0.10)
         p50 = pct(0.50)
         p90 = pct(0.90)
         p95 = pct(0.95)
         p99 = pct(0.99)
-        clipped_ratio = round(clipped_white / max(1, sampled), 4)
-        crushed_ratio = round(crushed_black / max(1, sampled), 4)
+        clipped_ratio = round(clipped_white / denom, 4)
+        crushed_ratio = round(crushed_black / denom, 4)
         dynamic_range = round(p95 - p05, 2)
         return {
             "width": w,
             "height": h,
+            "opaqueRatio": round(opaque_ratio, 4),
             "meanLuma": mean_luma,
             "p05Luma": p05,
             "p10Luma": p10,
@@ -135,8 +152,13 @@ def main():
     t0 = time.time()
 
     ir_probe = _load_probe_module()
-    scene, cam, step_frame, f_start, f_end, fps, loader_mode = ir_probe.load_scene_driver(args)
+    prod_samples = args.samples if args.samples is not None else 48
+    prod_threads = max(1, os.cpu_count() or 8)
+    scene, cam, step_frame, f_start, f_end, fps, loader_mode = ir_probe.load_scene_driver(
+        args, preview_samples=prod_samples, preview_threads=prod_threads
+    )
     scene.camera = cam
+    scene.render.threads_mode = "AUTO"
     scene.render.image_settings.file_format = "PNG"
     scene.render.image_settings.color_mode = "RGBA"
     scene.render.resolution_percentage = max(25, min(100, int(args.res_scale)))
@@ -164,17 +186,22 @@ def main():
             "photometry": metrics,
         })
 
-        if metrics["p90Luma"] < 28.0 or metrics["crushedBlackRatio"] > 0.90:
+        # Require both p90 and high-percentile p99 to be dark so compact bright subjects on dark/space studio backdrops pass
+        is_crushed_dark = (metrics["p90Luma"] < 24.0 and metrics["p99Luma"] < 55.0) or (
+            metrics["crushedBlackRatio"] > 0.92 and metrics["p99Luma"] < 65.0
+        )
+        if is_crushed_dark:
             defects.append({
                 "code": "LOOKDEV_CRUSHED_DARK",
                 "severity": "major",
                 "frame": f,
                 "timeSec": t_sec,
                 "p90Luma": metrics["p90Luma"],
+                "p99Luma": metrics["p99Luma"],
                 "crushedBlackRatio": metrics["crushedBlackRatio"],
-                "message": f"L1.5 look-dev frame f{f} suffers crushed darkness (p90Luma={metrics['p90Luma']}, crushedBlack={metrics['crushedBlackRatio']*100:.1f}%) — check HDRI/lights/metallic shaders before L2 bake.",
+                "message": f"L1.5 look-dev frame f{f} suffers crushed darkness (p90={metrics['p90Luma']}, p99={metrics['p99Luma']}, crushedBlack={metrics['crushedBlackRatio']*100:.1f}%) — check HDRI/lights/metallic shaders before L2 bake.",
             })
-        elif metrics["dynamicRange"] < 6.0:
+        elif metrics["dynamicRange"] < 6.0 and (metrics["p99Luma"] - metrics["p05Luma"]) < 15.0:
             defects.append({
                 "code": "LOOKDEV_FLAT_FRAME",
                 "severity": "major",

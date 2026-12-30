@@ -1,7 +1,8 @@
 // Code2Video v5.2 — Deterministic Text-vs-Rendered-Background Pixel Luminance Contrast Operator
 // Closes the cross-engine legibility blind spot where geometric STL margins rho(t) are green,
-// yet Cycles specular glare, bright clouds, or deep shadows swallow subtitles / HUD text on rendered pixels.
-// Uses exact WCAG 2.1 relative luminance contrast ratio directly on rendered MP4 pixels (zero VLM cost).
+// yet Cycles specular glare, bright clouds, deep shadows, or foreground occlusion swallow subtitles/HUD text.
+// Measures strictly from ACTUAL rendered MP4 pixels (zero unrendered-DOM bypass!) across localized sub-windows
+// using exact WCAG 2.1 relative luminance contrast ratio (zero VLM cost).
 
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -37,7 +38,40 @@ function percentile(sorted, p) {
 }
 
 /**
- * Evaluate pixel-level WCAG 2.1 legibility contrast for every visible text box on a single rendered RGBA frame.
+ * Compute rendered pixel stroke-vs-local-background contrast inside a sub-window [sx0..sx1, y0..y1].
+ * Uses p04 and p96 (handling thin fonts with 3-7% stroke area) against local median background p50,
+ * strictly grounded in rendered pixels so occluded/invisible DOM text can NEVER get a fake 21:1 pass.
+ */
+function measureSlicePixelContrast(rgba, width, sx0, sy0, sx1, sy1) {
+  const sw = sx1 - sx0 + 1;
+  const sh = sy1 - sy0 + 1;
+  const stepX = sw > 120 ? 2 : 1;
+  const stepY = sh > 60 ? 2 : 1;
+  const lumas = [];
+  for (let y = sy0; y <= sy1; y += stepY) {
+    for (let x = sx0; x <= sx1; x += stepX) {
+      const o = (y * width + x) * 4;
+      lumas.push(wcagRelativeLuminance(rgba[o], rgba[o + 1], rgba[o + 2]));
+    }
+  }
+  if (lumas.length < 12) return null;
+  lumas.sort((a, b) => a - b);
+  const lP04 = percentile(lumas, 0.04);
+  const lMed = percentile(lumas, 0.50);
+  const lP96 = percentile(lumas, 0.96);
+  const strokeVsBg = Math.max(wcagContrastRatio(lP96, lMed), wcagContrastRatio(lMed, lP04));
+  const fullSpread = wcagContrastRatio(lP96, lP04);
+  return {
+    lP04,
+    lMed,
+    lP96,
+    strokeVsBg,
+    fullSpread,
+  };
+}
+
+/**
+ * Evaluate pixel-level WCAG 2.1 legibility contrast for every steady-state text box on a single rendered RGBA frame.
  * Pure function — unit-testable on synthetic RGBA buffers and real MP4 decoded frames alike.
  */
 export function evaluateTextContrastOnFrame({
@@ -49,6 +83,7 @@ export function evaluateTextContrastOnFrame({
   coordHeight = null,
   frame = 0,
   timeSec = 0,
+  minSteadyOpacity = 0.9,
   majorThresholdNormal = 2.6,
   majorThresholdLarge = 2.2,
   minorThresholdNormal = 3.5,
@@ -61,6 +96,8 @@ export function evaluateTextContrastOnFrame({
 
   for (const t of texts) {
     if (!t || !Array.isArray(t.box) || t.box.length < 4) continue;
+    // Skip fade-in/fade-out and transition-layer texts to eliminate mid-fade false positives
+    if ((t.opacity ?? 1) < minSteadyOpacity || t.layerId) continue;
     const rawText = String(t.text || '').trim();
     if (!rawText) continue;
 
@@ -72,37 +109,23 @@ export function evaluateTextContrastOnFrame({
     const bh = y1 - y0 + 1;
     if (bw < 6 || bh < 6) continue;
 
-    // Sample rendered pixel relative luminances inside text bounding box
-    const stepX = bw > 160 ? 2 : 1;
-    const stepY = bh > 60 ? 2 : 1;
-    const innerLumas = [];
-    for (let y = y0; y <= y1; y += stepY) {
-      for (let x = x0; x <= x1; x += stepX) {
-        const o = (y * width + x) * 4;
-        innerLumas.push(wcagRelativeLuminance(rgba[o], rgba[o + 1], rgba[o + 2]));
-      }
+    // For wide subtitle/label boxes, split horizontally into 2..4 localized sub-windows so a dark corner
+    // on one end cannot mask glare-swallowed text on the other end.
+    const numSlices = bw > Math.max(72, bh * 2.2)
+      ? Math.min(4, Math.max(2, Math.round(bw / Math.max(bh * 2.2, 56))))
+      : 1;
+    const sliceResults = [];
+    for (let si = 0; si < numSlices; si++) {
+      const subX0 = x0 + Math.floor((bw * si) / numSlices);
+      const subX1 = si === numSlices - 1 ? x1 : Math.max(subX0, x0 + Math.floor((bw * (si + 1)) / numSlices) - 1);
+      const sr = measureSlicePixelContrast(rgba, width, subX0, y0, subX1, y1);
+      if (sr) sliceResults.push(sr);
     }
-    if (innerLumas.length < 16) continue;
-    innerLumas.sort((a, b) => a - b);
+    if (!sliceResults.length) continue;
 
-    // Typography physics: strokes typically occupy 15-35% of a glyph bounding box while background behind
-    // glyphs occupies 65-85%. Therefore:
-    //   - L_p08 vs L_p92 captures actual rendered stroke-vs-background (including drop-shadows/outlines/pills)
-    //   - L_fg vs L_boxMed checks declared foreground color against true interior background luminance
-    const lP08 = percentile(innerLumas, 0.08);
-    const lMed = percentile(innerLumas, 0.50);
-    const lP92 = percentile(innerLumas, 0.92);
-    const intraBoxContrast = wcagContrastRatio(lP92, lP08);
-
-    let fgVsBgContrast = null;
-    if (Array.isArray(t.fgRgb) && t.fgRgb.length >= 3) {
-      const lFg = wcagRelativeLuminance(t.fgRgb[0], t.fgRgb[1], t.fgRgb[2]);
-      fgVsBgContrast = wcagContrastRatio(lFg, lMed);
-    }
-
-    // Legible if EITHER rendered pixels inside the box show strong stroke/outline contrast OR declared fg vs inner bg is strong
-    const effectiveContrast =
-      fgVsBgContrast !== null ? Math.max(intraBoxContrast, fgVsBgContrast) : intraBoxContrast;
+    // Worst localized sub-window determines true legibility across the whole line of text
+    const worstSlice = sliceResults.reduce((a, b) => (b.strokeVsBg < a.strokeVsBg ? b : a));
+    const effectiveContrast = worstSlice.strokeVsBg;
     if (effectiveContrast < minContrast) minContrast = effectiveContrast;
 
     const isLarge = (Number(t.fontSizePx || 0) >= 24) || (t.box[3] >= 28);
@@ -110,18 +133,20 @@ export function evaluateTextContrastOnFrame({
     const minTh = isLarge ? minorThresholdLarge : minorThresholdNormal;
 
     if (effectiveContrast < minTh) {
+      const severity = effectiveContrast < majTh ? 'major' : 'minor';
+      const activeTh = severity === 'major' ? majTh : minTh;
       findings.push({
         code: 'STL_TEXT_LOW_CONTRAST',
-        severity: effectiveContrast < majTh ? 'major' : 'minor',
+        severity,
         frame,
         timeSec,
         text: rawText.slice(0, 48),
         box: t.box,
         contrastRatio: Number(effectiveContrast.toFixed(2)),
-        intraBoxContrast: Number(intraBoxContrast.toFixed(2)),
-        fgVsBgContrast: fgVsBgContrast !== null ? Number(fgVsBgContrast.toFixed(2)) : null,
-        threshold: majTh,
-        message: `Text "${rawText.slice(0, 36)}" has low rendered pixel legibility contrast (${effectiveContrast.toFixed(2)}:1 < ${majTh}:1) at f${frame} (${timeSec}s).`,
+        sliceCount: sliceResults.length,
+        worstSliceSpread: Number(worstSlice.fullSpread.toFixed(2)),
+        threshold: activeTh,
+        message: `Text "${rawText.slice(0, 36)}" has low rendered pixel legibility contrast (${effectiveContrast.toFixed(2)}:1 < ${activeTh}:1, slices=${sliceResults.length}) at f${frame} (${timeSec}s).`,
       });
     }
   }
@@ -136,7 +161,7 @@ export function evaluateTextContrastOnFrame({
 }
 
 /**
- * Scan rendered MP4 frames at sampled geometry text timestamps to verify pixel-level text legibility.
+ * Scan rendered MP4 frames at sampled steady-state geometry text timestamps to verify pixel-level text legibility.
  */
 export function scanVideoTextContrast({ mp4Path, geometry, maxSampledFrames = 12, options = {} }) {
   const samples = geometry?.textSamples || [];

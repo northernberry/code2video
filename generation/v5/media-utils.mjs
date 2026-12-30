@@ -219,23 +219,33 @@ export function extractMicroClip(mp4Path, outMp4Path, { startSec, endSec, width 
 
 /**
  * Extract a single PNG frame at exact timestamp for visual witness or diffusion control.
+ * Automatically clamps/backs off if seeking past EOF PTS would emit 0 frames.
  */
 export function extractStillPng(mp4Path, outPngPath, timeSec) {
   mkdirSync(dirname(outPngPath), { recursive: true });
   const { ffmpeg, env } = resolveMediaTools();
-  const res = spawnSync(
-    ffmpeg,
-    [
-      '-y', '-v', 'error',
-      '-ss', Math.max(0, timeSec).toFixed(3),
-      '-i', mp4Path,
-      '-frames:v', '1',
-      outPngPath,
-    ],
-    { env, encoding: 'utf8' }
-  );
-  if (res.status !== 0) {
-    throw new Error(`ffmpeg extractStillPng failed: ${res.stderr}`);
-  }
-  return outPngPath;
+  const tryExtract = (t) => {
+    const res = spawnSync(
+      ffmpeg,
+      [
+        '-y', '-v', 'error',
+        '-ss', Math.max(0, t).toFixed(3),
+        '-i', mp4Path,
+        '-frames:v', '1',
+        outPngPath,
+      ],
+      { env, encoding: 'utf8' }
+    );
+    if (res.status !== 0) {
+      throw new Error(`ffmpeg extractStillPng failed: ${res.stderr}`);
+    }
+    return existsSync(outPngPath);
+  };
+  const requested = Math.max(0, Number(timeSec || 0));
+  if (tryExtract(requested)) return outPngPath;
+  if (requested > 0 && tryExtract(Math.max(0, requested - 0.12))) return outPngPath;
+  const meta = probeVideo(mp4Path);
+  const safeEnd = Math.max(0, (meta.durationSec || 0) - 1.0 / Math.max(1, meta.fps || 30));
+  if (tryExtract(safeEnd)) return outPngPath;
+  throw new Error(`ffmpeg extractStillPng produced no output file for t=${requested}s (duration=${meta.durationSec}s): ${outPngPath}`);
 }

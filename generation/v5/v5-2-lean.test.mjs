@@ -11,18 +11,20 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { bakeSimulation, clearMemoizedBakes, createMemoizedBake, createSeededRng } from './primitives/bake-sim.mjs';
 import { evaluateTextContrastOnFrame, scanVideoTextContrast, wcagContrastRatio, wcagRelativeLuminance } from './text-contrast.mjs';
 import { buildStage2BlindPack, evaluateLexicographicGate, verifySourceAnchor } from './v2-blind-pack.mjs';
 import { createInspectionBudget, inspectBurst, inspectFrame } from './v2-inspect-tool.mjs';
 import { runEngineSpecificChecks } from './engine-adapters.mjs';
+import { aggregateGeometryTimeline } from './geometry-stl.mjs';
 import { encodePngRgba } from './diffusion-tool.mjs';
 import { resolveMediaTools } from './media-utils.mjs';
 import { decodePngRgba } from '../v3/v1-monitor.mjs';
 
 const REPO_ROOT = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
+const CLI = path.join(REPO_ROOT, 'generation/v5/cli.mjs');
 
 function makeSyntheticMp4(tmpDir, { width = 320, height = 180, frames = 90, fps = 30, paintFrame }) {
   const framesDir = path.join(tmpDir, 'frames');
@@ -399,4 +401,208 @@ test('V52-5: blender_lookdev_probe.py compiles cleanly and engine-adapters enfor
     lookdevReportPayload: { version: 'c2v-v5.2-lookdev-l15-v1', stills: [{ frame: 20 }], defects: [] },
   });
   assert.equal(cleanRes.defects.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 6. Carbon Pre-Freeze Audit Regression Tests (P0-1, P0-2, P1-1..P1-4, P2-1..P2-2)
+// ---------------------------------------------------------------------------
+test('V52-6 (P0-1): Missing --brief never washes out explicit_brief defects; curly quotes/dashes/Markdown match cleanly', () => {
+  const richBrief = 'Animate Newton’s cradle and a hinge folding **0–90 degrees** smoothly.';
+  assert.equal(
+    verifySourceAnchor({ sourceAnchor: { type: 'explicit_brief', verbatimQuote: "Newton's cradle" } }, richBrief).grounded,
+    true
+  );
+  assert.equal(
+    verifySourceAnchor({ sourceAnchor: { type: 'explicit_brief', verbatimQuote: 'folding 0-90 degrees' } }, richBrief).grounded,
+    true
+  );
+
+  // Real CLI test: omitting --brief with explicit_brief major + needs_fix MUST fail closed (exit 1, NOT exit 0!)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'c2v-v52-p01-'));
+  try {
+    const mp4Path = makeSyntheticMp4(tmpDir, {
+      width: 160, height: 90, frames: 20, fps: 20,
+      paintFrame: (rgba, w, h, f) => {
+        for (let i = 0; i < w * h; i++) { rgba[i * 4] = 40 + f; rgba[i * 4 + 1] = 80; rgba[i * 4 + 2] = 120; rgba[i * 4 + 3] = 255; }
+      },
+    });
+    const v2AuditPath = path.join(tmpDir, 'v2.json');
+    fs.writeFileSync(v2AuditPath, JSON.stringify({
+      overallVerdict: 'needs_fix',
+      defects: [{
+        timestamp: '00:01',
+        severity: 'major',
+        category: 'brief_adherence',
+        sourceAnchor: { type: 'explicit_brief', verbatimQuote: 'folding 0-90 degrees' },
+        description: 'Hinge never folds.',
+      }],
+    }));
+    const rNoBrief = spawnSync(process.execPath, [CLI, 'verify-video', '--mp4', mp4Path, '--v2-audit', v2AuditPath, '--enforce-anchor', '--no-pack'], { encoding: 'utf8' });
+    assert.equal(rNoBrief.status, 1, `Missing --brief must NEVER fail-open to exit 0! stdout=${rNoBrief.stdout}`);
+
+    // Mistyped --brief path MUST fail closed (exit 2)
+    const rBadBrief = spawnSync(process.execPath, [CLI, 'verify-video', '--mp4', mp4Path, '--brief', path.join(tmpDir, 'missing_brief.txt'), '--no-pack'], { encoding: 'utf8' });
+    assert.notEqual(rBadBrief.status, 0, 'Non-existent --brief path must fail closed');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('V52-7 (P0-2): Default --engine auto runs --lookdev-report and arbitrary-named --geometry-ir without silent drop', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'c2v-v52-p02-'));
+  try {
+    const mp4Path = makeSyntheticMp4(tmpDir, {
+      width: 160, height: 90, frames: 20, fps: 20,
+      paintFrame: (rgba, w, h, f) => {
+        for (let i = 0; i < w * h; i++) { rgba[i * 4] = 50 + f; rgba[i * 4 + 1] = 90; rgba[i * 4 + 2] = 130; rgba[i * 4 + 3] = 255; }
+      },
+    });
+    const ldPath = path.join(tmpDir, 'report_l15.json');
+    fs.writeFileSync(ldPath, JSON.stringify({
+      version: 'c2v-v5.2-lookdev-l15-v1',
+      stills: [{ frame: 5 }],
+      defects: [{ code: 'LOOKDEV_CRUSHED_DARK', severity: 'major', frame: 5, timeSec: 0.25, message: 'Dead black render' }],
+    }));
+    // Default --engine auto (NO --engine blender passed!) MUST detect blender & exit 1!
+    const r = spawnSync(process.execPath, [CLI, 'verify-video', '--mp4', mp4Path, '--lookdev-report', ldPath, '--no-pack'], { encoding: 'utf8' });
+    assert.equal(r.status, 1, `Default --engine auto must enforce --lookdev-report defects! stdout=${r.stdout}`);
+    assert.ok(r.stdout.includes('LOOKDEV_CRUSHED_DARK'));
+
+    // Arbitrary-named IR file (no "blender" in filename) with engine:"blender" inside JSON MUST also be audited!
+    const irPath = path.join(tmpDir, 'scene_diag_42.json');
+    fs.writeFileSync(irPath, JSON.stringify({
+      engine: 'blender',
+      width: 1280, height: 720, fps: 30, floorZ: 0,
+      blenderDiagnostics: { pillowShadingRisks: [], unassignedMaterials: ['MainGear'], cameraClipViolations: [] },
+      frames: [{ frame: 0, timeSec: 0, subjects: [{ id: 'MainGear', box: [400, 200, 300, 300], rawBox: [400, 200, 300, 300], worldMinY: 0.1 }] }],
+    }));
+    const rIr = runEngineSpecificChecks({ engine: 'auto', geometryIrPath: irPath });
+    assert.equal(rIr.detectedEngine, 'blender');
+    assert.ok(rIr.defects.some((d) => d.code === 'BLENDER_UNASSIGNED_MATERIAL'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('V52-8 (P1-1): text-contrast blocks occluded white DOM text, skips fade-in frames, catches half-glare wide subtitles, and reports exact minor threshold', () => {
+  const w = 360, h = 120;
+  const fill = (rgba, x0, y0, rw, rh, [r, g, b]) => {
+    for (let y = y0; y < Math.min(h, y0 + rh); y++) {
+      for (let x = x0; x < Math.min(w, x0 + rw); x++) {
+        const o = (y * w + x) * 4;
+        rgba[o] = r; rgba[o + 1] = g; rgba[o + 2] = b; rgba[o + 3] = 255;
+      }
+    }
+  };
+
+  // 1. Occluded white DOM text (fgRgb=[255,255,255], but rendered pixels are uniform dark [20,20,20]) -> MUST CATCH (no 21:1 bypass!)
+  const rgbaOccluded = new Uint8Array(w * h * 4);
+  fill(rgbaOccluded, 0, 0, w, h, [20, 20, 20]);
+  const rOcc = evaluateTextContrastOnFrame({
+    width: w, height: h, rgba: rgbaOccluded,
+    texts: [{ text: 'Occluded Label', box: [20, 20, 140, 24], fgRgb: [255, 255, 255], opacity: 1.0, fontSizePx: 18 }],
+  });
+  assert.equal(rOcc.findings[0]?.code, 'STL_TEXT_LOW_CONTRAST');
+  assert.equal(rOcc.findings[0]?.severity, 'major');
+
+  // 2. Mid-fade-in badge (opacity=0.27) -> MUST be skipped (0 false positive!)
+  const rFade = evaluateTextContrastOnFrame({
+    width: w, height: h, rgba: rgbaOccluded,
+    texts: [{ text: 'Fading Title', box: [20, 20, 140, 24], fgRgb: [255, 255, 255], opacity: 0.27, fontSizePx: 24 }],
+  });
+  assert.equal(rFade.findings.length, 0, 'Mid-fade-in text must not trigger false positive');
+
+  // 3. Wide subtitle: left half readable (white on dark), right half swallowed by white glare -> MUST CATCH!
+  const rgbaHalfGlare = new Uint8Array(w * h * 4);
+  fill(rgbaHalfGlare, 0, 0, 150, h, [18, 22, 30]);
+  fill(rgbaHalfGlare, 150, 0, w - 150, h, [242, 244, 246]);
+  for (let x = 24; x < 316; x += 10) fill(rgbaHalfGlare, x, 44, 3, 18, [255, 255, 255]);
+  const rHalf = evaluateTextContrastOnFrame({
+    width: w, height: h, rgba: rgbaHalfGlare,
+    texts: [{ text: 'Long subtitle spanning dark and glare', box: [20, 40, 300, 26], fgRgb: [255, 255, 255], opacity: 1.0, fontSizePx: 18 }],
+  });
+  assert.equal(rHalf.findings[0]?.code, 'STL_TEXT_LOW_CONTRAST');
+  assert.equal(rHalf.findings[0]?.severity, 'major');
+  assert.ok(rHalf.findings[0]?.sliceCount >= 2);
+
+  // 4. Minor range (~3.0:1 between 2.6 and 3.5) MUST report threshold === 3.5, never 2.6!
+  const rgbaMinor = new Uint8Array(w * h * 4);
+  fill(rgbaMinor, 0, 0, w, h, [130, 130, 130]); // L ≈ 0.223
+  for (let x = 24; x < 136; x += 10) fill(rgbaMinor, x, 24, 3, 16, [235, 235, 235]); // L ≈ 0.831 -> ratio ~3.23
+  const rMin = evaluateTextContrastOnFrame({
+    width: w, height: h, rgba: rgbaMinor,
+    texts: [{ text: 'Mid Contrast', box: [20, 20, 120, 22], opacity: 1.0, fontSizePx: 16 }],
+  });
+  assert.equal(rMin.findings[0]?.severity, 'minor');
+  assert.equal(rMin.findings[0]?.threshold, 3.5);
+  assert.ok(rMin.findings[0]?.message.includes('< 3.5:1'));
+});
+
+test('V52-9 (P1-2 + P2-1): EOF inspectFrame/inspectBurst never crash ENOENT; pixel endpoint crop & CLI budget-file enforce caps', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'c2v-v52-eof-'));
+  try {
+    const mp4Path = makeSyntheticMp4(tmpDir, {
+      width: 320, height: 180, frames: 90, fps: 30, // exact 3.000s duration
+      paintFrame: (rgba, w, h, f) => {
+        for (let i = 0; i < w * h; i++) { rgba[i * 4] = 30 + f; rgba[i * 4 + 1] = 70; rgba[i * 4 + 2] = 140; rgba[i * 4 + 3] = 255; }
+      },
+    });
+    // Exact EOF timeSec=3.0 & endSec=3.0 MUST NOT throw ENOENT!
+    const fRes = inspectFrame({ mp4Path, timeSec: 3.0, outPath: path.join(tmpDir, 'eof_still.png') });
+    assert.ok(fs.existsSync(fRes.outPath));
+    const bRes = inspectBurst({ mp4Path, startSec: 2.5, endSec: 3.0, fps: 6, outDir: path.join(tmpDir, 'eof_burst') });
+    assert.ok(bRes.clampedDurationSec > 0.2);
+    assert.ok(fs.existsSync(bRes.stripPath));
+
+    // Pixel endpoint array [240, 10, 300, 40] -> w=60, h=30 (NOT w=300, h=40!), zoom=2 -> 120x60
+    const pxCrop = inspectFrame({ mp4Path, timeSec: 1.0, cropBox: [240, 10, 300, 40], zoom: 2, outPath: path.join(tmpDir, 'px_crop.png') });
+    assert.deepEqual(pxCrop.cropPixels, [240, 10, 60, 30]);
+    assert.equal(pxCrop.width, 120);
+    assert.equal(pxCrop.height, 60);
+
+    // Wide strip uniform scaling (no vertical stretching!)
+    const wideCrop = inspectFrame({ mp4Path, timeSec: 1.0, cropBox: [0, 150, 320, 170], zoom: 4, outPath: path.join(tmpDir, 'wide.png') });
+    assert.equal(Math.round((wideCrop.width / wideCrop.height) * 10), Math.round((320 / 20) * 10));
+
+    // Invalid NaN crop throws cleanly
+    assert.throws(() => inspectFrame({ mp4Path, timeSec: 1.0, cropBox: [0, 0, Number.NaN, 10], outPath: path.join(tmpDir, 'bad.png') }));
+
+    // Real CLI cross-process --budget-file blocks 3rd call when --max-calls 2
+    const budgetFile = path.join(tmpDir, 'budget.json');
+    const c1 = spawnSync(process.execPath, [CLI, 'inspect-frame', '--mp4', mp4Path, '--time', '1.0', '--crop', '240,10,300,40', '--budget-file', budgetFile, '--max-calls', '2', '--out', path.join(tmpDir, 'c1.png')], { encoding: 'utf8' });
+    const c2 = spawnSync(process.execPath, [CLI, 'inspect-burst', '--mp4', mp4Path, '--start', '2.5', '--end', '3.0', '--budget-file', budgetFile, '--max-calls', '2', '--out', path.join(tmpDir, 'c2_burst')], { encoding: 'utf8' });
+    const c3 = spawnSync(process.execPath, [CLI, 'inspect-frame', '--mp4', mp4Path, '--time', '1.5', '--budget-file', budgetFile, '--max-calls', '2', '--out', path.join(tmpDir, 'c3.png')], { encoding: 'utf8' });
+    assert.equal(c1.status, 0, c1.stderr);
+    assert.equal(c2.status, 0, c2.stderr);
+    assert.notEqual(c3.status, 0, '3rd CLI inspect call exceeding --max-calls 2 must fail closed');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('V52-10 (P1-4 + P2-2): Unsigned numeric text counters group across frames; string RNG seeds diverge deterministically', () => {
+  const frames = [0, 1, 2, 3].map((f) => ({
+    frame: f,
+    timeSec: f / 30,
+    bones: [],
+    findings: [{
+      code: 'STL_TEXT_SHAPE_COLLISION',
+      severity: 'major',
+      frame: f,
+      timeSec: f / 30,
+      marginPx: -5,
+      entityA: `text:"Angle ${57 + f}°"`,
+      entityB: 'svg:rect',
+      message: `Angle ${57 + f}° overlaps bar`,
+    }],
+  }));
+  const agg = aggregateGeometryTimeline(frames, { coarseStride: 1 });
+  assert.equal(agg.defects.length, 1, 'Unsigned dynamic numeric labels must aggregate into 1 persistent defect');
+  assert.equal(agg.defects[0].durationFrames, 4);
+
+  const ra1 = createSeededRng('boids_scene_alpha');
+  const ra2 = createSeededRng('boids_scene_alpha');
+  const rb1 = createSeededRng('boids_scene_beta');
+  assert.equal(ra1(), ra2());
+  assert.notEqual(ra1(), rb1());
 });

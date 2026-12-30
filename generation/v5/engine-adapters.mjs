@@ -134,11 +134,36 @@ export function runEngineSpecificChecks({
   const notes = [];
   let offlineGeometry = null;
 
-  // Resolve effective engine when set to auto
+  // Load optional offline SceneGeometryIR & L1.5 Look-Dev payloads BEFORE auto-engine detection
+  let irData = geometryIrPayload;
+  if (!irData && geometryIrPath && existsSync(resolve(geometryIrPath))) {
+    const raw = readFileSync(resolve(geometryIrPath), 'utf8').trim();
+    if (raw.startsWith('{') || raw.startsWith('[')) {
+      irData = JSON.parse(raw);
+    } else {
+      const frames = raw.split('\n').filter(Boolean).map((line) => JSON.parse(line));
+      irData = { engine: norm === 'auto' ? null : norm, frames };
+    }
+  }
+
+  let lookdevData = lookdevReportPayload;
+  if (!lookdevData && lookdevReportPath && existsSync(resolve(lookdevReportPath))) {
+    lookdevData = JSON.parse(readFileSync(resolve(lookdevReportPath), 'utf8'));
+  }
+
+  // Resolve effective engine when set to auto (inspecting parsed payloads, not just filename strings!)
   let detectedEngine = norm;
   if (norm === 'auto') {
-    if (geometryIrPayload?.engine === 'blender' || (geometryIrPath && String(geometryIrPath).includes('blender'))) {
+    const irEngine = irData?.engine ? (() => { try { return normalizeEngine(irData.engine); } catch { return null; } })() : null;
+    if (
+      lookdevData ||
+      irEngine === 'blender' ||
+      irData?.blenderDiagnostics ||
+      (geometryIrPath && String(geometryIrPath).includes('blender'))
+    ) {
       detectedEngine = 'blender';
+    } else if (irEngine && irEngine !== 'auto') {
+      detectedEngine = irEngine;
     } else if (geometry?.telemetry?.threeActiveFrames > 0) {
       detectedEngine = 'three';
     } else if (geometry?.telemetry?.canvasIrFrames > 0 || geometry?.telemetry?.maxCanvasCount > 0) {
@@ -147,18 +172,6 @@ export function runEngineSpecificChecks({
       detectedEngine = 'diffusion_hybrid';
     } else {
       detectedEngine = 'svg';
-    }
-  }
-
-  // Optional offline SceneGeometryIR payload (used by Blender 0.5s dry-run or standalone Canvas/3D exporters)
-  let irData = geometryIrPayload;
-  if (!irData && geometryIrPath && existsSync(resolve(geometryIrPath))) {
-    const raw = readFileSync(resolve(geometryIrPath), 'utf8').trim();
-    if (raw.startsWith('{') || raw.startsWith('[')) {
-      irData = JSON.parse(raw);
-    } else {
-      const frames = raw.split('\n').filter(Boolean).map((line) => JSON.parse(line));
-      irData = { engine: detectedEngine, frames };
     }
   }
 
@@ -234,10 +247,6 @@ export function runEngineSpecificChecks({
       const bRes = evaluateBlenderDiagnostics(irData, { floorY });
       offlineGeometry = bRes.irGeometry;
       defects.push(...bRes.defects);
-    }
-    let lookdevData = lookdevReportPayload;
-    if (!lookdevData && lookdevReportPath && existsSync(resolve(lookdevReportPath))) {
-      lookdevData = JSON.parse(readFileSync(resolve(lookdevReportPath), 'utf8'));
     }
     if (lookdevData && Array.isArray(lookdevData.defects)) {
       for (const d of lookdevData.defects) {

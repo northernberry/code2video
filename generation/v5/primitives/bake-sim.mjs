@@ -4,10 +4,25 @@
 // and 100% bit-reproducible output across worker tabs.
 
 /**
- * Deterministic Mulberry32 PRNG in [0, 1). Never use Math.random() inside baked simulations.
+ * Hash numeric or string seeds deterministically into a non-zero uint32 (FNV-1a for strings).
+ */
+function normalizeSeedUint32(seed) {
+  if (typeof seed === 'number' && Number.isFinite(seed)) return (seed >>> 0) || 1;
+  const s = String(seed ?? '42');
+  if (/^-?\d+$/.test(s)) return (Number(s) >>> 0) || 1;
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h || 1;
+}
+
+/**
+ * Deterministic Mulberry32 PRNG in [0, 1). Accepts numeric or string seeds.
  */
 export function createSeededRng(seed = 42) {
-  let a = (Number(seed) >>> 0) || 1;
+  let a = normalizeSeedUint32(seed);
   return () => {
     a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);

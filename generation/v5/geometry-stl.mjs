@@ -467,9 +467,10 @@ async function extractBrowserGeometryFrame(page, frame, fps, width, height) {
     };
 
     const parseRgb = (colorStr) => {
-      if (!colorStr || colorStr === 'none' || colorStr === 'transparent') return null;
-      const m = String(colorStr).match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i);
+      if (!colorStr || colorStr === 'none' || colorStr === 'transparent' || String(colorStr).startsWith('url(')) return null;
+      const m = String(colorStr).match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[\s,/]+([\d.]+))?\s*\)/i);
       if (!m) return null;
+      if (m[4] !== undefined && parseFloat(m[4]) < 0.25) return null;
       return [Math.round(parseFloat(m[1])), Math.round(parseFloat(m[2])), Math.round(parseFloat(m[3]))];
     };
 
@@ -487,10 +488,13 @@ async function extractBrowserGeometryFrame(page, frame, fps, width, height) {
       const box = toRelBox(r);
       if (isClippedOut(el, box)) continue;
       const cs = getComputedStyle(el);
+      const fillRgb = parseRgb(cs.fill);
+      const strokeRgb = parseAlpha(cs.stroke) >= 0.25 ? parseRgb(cs.stroke) : null;
       texts.push({
         text: txt.slice(0, 60),
         box,
-        fgRgb: parseRgb(cs.fill) || parseRgb(cs.color),
+        fgRgb: fillRgb || strokeRgb,
+        opacity: +op.toFixed(2),
         fontSizePx: +(parseFloat(cs.fontSize || '16') || 16).toFixed(1),
         zIndex: getZ(el),
         layerId: getTransitionLayerId(el),
@@ -507,7 +511,8 @@ async function extractBrowserGeometryFrame(page, frame, fps, width, height) {
       if (!parent || parent.closest('svg')) continue;
       const txt = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
       if (!txt) continue;
-      if (cumOpacity(parent) < 0.25) continue;
+      const pop = cumOpacity(parent);
+      if (pop < 0.25) continue;
       const range = document.createRange();
       range.selectNodeContents(node);
       const rects = Array.from(range.getClientRects()).filter((r) => r.width >= 2 && r.height >= 2);
@@ -524,6 +529,7 @@ async function extractBrowserGeometryFrame(page, frame, fps, width, height) {
           text: txt.slice(0, 60),
           box,
           fgRgb,
+          opacity: +pop.toFixed(2),
           fontSizePx,
           zIndex: pZ,
           layerId,
@@ -815,7 +821,8 @@ export function aggregateGeometryTimeline(ordered, options = {}) {
     }
   }
 
-  const normEnt = (s) => String(s || '').replace(/[+-]\d+(?:\.\d+)?(?=[°%x×])/g, '#');
+  const normEnt = (s) =>
+    String(s || '').replace(/^text:"([\s\S]*)"$/, (_, t) => `text:"${t.replace(/[+-]?\d+(?:\.\d+)?/g, '#')}"`);
   const grouped = new Map();
   for (const r of ordered) {
     for (const fn of r.findings) {
@@ -947,8 +954,9 @@ export async function scanProjectGeometryStl(projectDir, options = {}) {
       });
       await seekFrame(f);
       const snap = await extractBrowserGeometryFrame(page, f, fps, width, height);
-      if (snap.texts.length > 0) {
-        textSamplePool.push({ frame: f, timeSec: snap.timeSec, texts: snap.texts });
+      const steadyTexts = snap.texts.filter((t) => (t.opacity ?? 1) >= 0.9 && !t.layerId);
+      if (steadyTexts.length > 0) {
+        textSamplePool.push({ frame: f, timeSec: snap.timeSec, texts: steadyTexts });
       }
       if (snap.three?.active) {
         telemetry.threeActiveFrames++;

@@ -213,7 +213,7 @@ def project_object(scene, cam, obj, W, H, floor_z):
     }, clip_violations
 
 
-def load_scene_driver(args):
+def load_scene_driver(args, preview_samples=1, preview_threads=1):
     """
     Load either a native `.blend` file or any Python Blender script.
     Returns (scene, cam, step_frame_fn, frame_start, frame_end, fps, mode).
@@ -239,7 +239,7 @@ def load_scene_driver(args):
     # Optional parametric rig compatibility (legacy/explicit build_scene + apply_frame)
     if hasattr(mod, "build_scene"):
         try:
-            rig = mod.build_scene(1, 1)
+            rig = mod.build_scene(preview_samples, preview_threads)
         except TypeError:
             rig = mod.build_scene()
         if isinstance(rig, dict) and "scene" in rig and "cam" in rig:

@@ -5,7 +5,7 @@
 // Enforces a hard session budget (maxTurns=2, maxCalls=3) so Stage-2 never spirals into latency bloat.
 // Uses pure-JS RGBA crop/resize/tiling to guarantee zero dependency on optional ffmpeg filter builds.
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { decodePngRgba } from '../v3/v1-monitor.mjs';
@@ -104,16 +104,20 @@ export function buildContactSheetPng(pngPaths, { cols = 2, thumbWidth = 640, gap
 }
 
 /**
- * Tool 1: Extract a native full-resolution frame at `timeSec`, with optional normalized [x0,y0,x1,y1]
- * or pixel {x,y,w,h} crop and clean upscale (default 2x) for reading small text/badges/seams.
+ * Tool 1: Extract a native full-resolution frame at `timeSec`, with optional normalized [x0,y0,x1,y1],
+ * pixel endpoint [x0,y0,x1,y1], or pixel {x,y,w,h} crop and uniform aspect-preserving upscale (default 2x).
  */
 export function inspectFrame({ mp4Path, timeSec, cropBox = null, zoom = 2, outPath }) {
   const absOut = resolve(outPath);
   mkdirSync(dirname(absOut), { recursive: true });
+  const meta = probeVideo(mp4Path);
+  const maxValidSec = Math.max(0, (meta.durationSec || 0) - 0.6 / Math.max(1, meta.fps || 30));
+  const clampedTime = Math.max(0, Math.min(maxValidSec, Number(timeSec || 0)));
+
   const tmpDir = mkdtempSync(join(tmpdir(), 'c2v-inspf-'));
   try {
     const rawStill = join(tmpDir, 'native.png');
-    extractStillPng(mp4Path, rawStill, Math.max(0, Number(timeSec || 0)));
+    extractStillPng(mp4Path, rawStill, clampedTime);
     const img = decodePngRgba(readFileSync(rawStill));
 
     if (!cropBox) {
@@ -121,7 +125,7 @@ export function inspectFrame({ mp4Path, timeSec, cropBox = null, zoom = 2, outPa
       return {
         tool: 'inspect_frame',
         outPath: absOut,
-        timeSec: Number(Number(timeSec || 0).toFixed(3)),
+        timeSec: Number(clampedTime.toFixed(3)),
         width: img.width,
         height: img.height,
         cropped: false,
@@ -130,7 +134,11 @@ export function inspectFrame({ mp4Path, timeSec, cropBox = null, zoom = 2, outPa
 
     let x, y, w, h;
     if (Array.isArray(cropBox) && cropBox.length === 4) {
-      const [x0, y0, x1, y1] = cropBox.map(Number);
+      const nums = cropBox.map(Number);
+      if (!nums.every(Number.isFinite)) {
+        throw new Error(`Invalid cropBox: all 4 values must be finite numbers, got ${JSON.stringify(cropBox)}`);
+      }
+      const [x0, y0, x1, y1] = nums;
       const isNormalized = x0 >= 0 && y0 >= 0 && x1 <= 1.001 && y1 <= 1.001 && x1 > x0 && y1 > y0;
       if (isNormalized) {
         x = x0 * img.width;
@@ -138,35 +146,45 @@ export function inspectFrame({ mp4Path, timeSec, cropBox = null, zoom = 2, outPa
         w = (x1 - x0) * img.width;
         h = (y1 - y0) * img.height;
       } else {
+        // Consistent [x0, y0, x1, y1] endpoint semantics matching CLI `--crop x0,y0,x1,y1`
         x = x0;
         y = y0;
-        w = x1;
-        h = y1;
+        w = x1 - x0;
+        h = y1 - y0;
       }
     } else if (cropBox && typeof cropBox === 'object') {
-      x = Number(cropBox.x || 0);
-      y = Number(cropBox.y || 0);
-      w = Number(cropBox.w || img.width);
-      h = Number(cropBox.h || img.height);
+      x = Number(cropBox.x ?? 0);
+      y = Number(cropBox.y ?? 0);
+      w = Number(cropBox.w ?? img.width);
+      h = Number(cropBox.h ?? img.height);
+      if (![x, y, w, h].every(Number.isFinite)) {
+        throw new Error(`Invalid cropBox object: values must be finite numbers, got ${JSON.stringify(cropBox)}`);
+      }
     } else {
       throw new Error('Invalid cropBox: expected [x0,y0,x1,y1] or {x,y,w,h}');
     }
 
-    const scale = Math.max(1, Math.min(4, Number(zoom || 2)));
-    const outWidth = Math.min(1920, Math.max(64, Math.round(w * scale)));
-    const outHeight = Math.min(1080, Math.max(64, Math.round(h * scale)));
+    if (w < 2 || h < 2) {
+      throw new Error(`Invalid cropBox dimensions (w=${w}, h=${h}): expected positive width/height >= 2px (for arrays use [x0,y0,x1,y1] with x1>x0 and y1>y0)`);
+    }
+
+    const reqScale = Math.max(1, Math.min(4, Number.isFinite(Number(zoom)) ? Number(zoom) : 2));
+    // Uniform aspect-preserving scale capped to 1920x1080 so wide subtitle strips never stretch vertically
+    const effScale = Math.max(0.1, Math.min(reqScale, 1920 / w, 1080 / h));
+    const outWidth = Math.max(2, Math.round(w * effScale));
+    const outHeight = Math.max(2, Math.round(h * effScale));
     const zoomed = cropAndResizeRgba(img, { x, y, w, h, outWidth, outHeight });
     writeFileSync(absOut, encodePngRgba(zoomed.width, zoomed.height, zoomed.rgba));
 
     return {
       tool: 'inspect_frame',
       outPath: absOut,
-      timeSec: Number(Number(timeSec || 0).toFixed(3)),
+      timeSec: Number(clampedTime.toFixed(3)),
       width: zoomed.width,
       height: zoomed.height,
       cropped: true,
       cropPixels: [Math.round(x), Math.round(y), Math.round(w), Math.round(h)],
-      zoom: scale,
+      zoom: Number(effScale.toFixed(3)),
     };
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
@@ -189,15 +207,19 @@ export function inspectBurst({
   const absOut = resolve(outDir);
   mkdirSync(absOut, { recursive: true });
   const meta = probeVideo(mp4Path);
-  const s = Math.max(0, Math.min(meta.durationSec || 0, Number(startSec || 0)));
-  const rawEnd = Number(endSec ?? s + 1.5);
-  const clampedDur = Math.max(0.25, Math.min(maxDurationSec, Math.max(0.25, rawEnd - s)));
-  const e = Math.min(meta.durationSec || s + clampedDur, s + clampedDur);
+  const maxValidSec = Math.max(0, (meta.durationSec || 0) - 0.6 / Math.max(1, meta.fps || 30));
+  const rawStart = Number.isFinite(Number(startSec)) ? Number(startSec) : 0;
+  const rawEnd = endSec !== undefined && Number.isFinite(Number(endSec)) ? Number(endSec) : rawStart + 1.5;
+
+  const s = Math.max(0, Math.min(Math.max(0, maxValidSec - 0.25), rawStart));
+  const targetDur = Math.max(0.25, Math.min(maxDurationSec, Math.max(0.25, rawEnd - s)));
+  const e = Math.min(maxValidSec, s + targetDur);
+  const effectiveDur = Math.max(0.05, e - s);
 
   const clipPath = join(absOut, `burst_${s.toFixed(2)}_${e.toFixed(2)}.mp4`);
-  extractMicroClip(mp4Path, clipPath, { startSec: s, endSec: e, width, crf: 21 });
+  extractMicroClip(mp4Path, clipPath, { startSec: s, endSec: Math.max(e, s + 0.5), width, crf: 21 });
 
-  const frameCount = Math.max(2, Math.min(6, Math.round(clampedDur * Math.max(2, Math.min(12, fps)))));
+  const frameCount = Math.max(2, Math.min(6, Math.round(effectiveDur * Math.max(2, Math.min(12, fps)))));
   const framePaths = [];
   const timestamps = [];
   for (let i = 0; i < frameCount; i++) {
@@ -215,7 +237,7 @@ export function inspectBurst({
     tool: 'inspect_burst',
     startSec: Number(s.toFixed(3)),
     endSec: Number(e.toFixed(3)),
-    clampedDurationSec: Number((e - s).toFixed(3)),
+    clampedDurationSec: Number(effectiveDur.toFixed(3)),
     clipPath,
     stripPath: strip?.outPath || null,
     framePaths,
@@ -256,4 +278,27 @@ export function createInspectionBudget({ maxTurns = 2, maxCalls = 3 } = {}) {
       return { turnsUsed, maxTurns, callsUsed, maxCalls, remainingCalls: maxCalls - callsUsed, history: [...history] };
     },
   };
+}
+
+/**
+ * Cross-process persistent inspection budget ledger for CLI `inspect-frame` / `inspect-burst` calls.
+ */
+export function consumePersistentBudget(budgetFile, toolName, { maxCalls = 3 } = {}) {
+  const abs = resolve(budgetFile);
+  let state = { callsUsed: 0, maxCalls, history: [] };
+  if (existsSync(abs)) {
+    state = JSON.parse(readFileSync(abs, 'utf8'));
+  }
+  const limit = Number(state.maxCalls || maxCalls);
+  if ((state.callsUsed || 0) >= limit) {
+    const err = new Error(`INSPECTION_BUDGET_EXCEEDED: persistent maxCalls=${limit} reached before "${toolName}".`);
+    err.code = 'INSPECTION_BUDGET_EXCEEDED';
+    throw err;
+  }
+  state.callsUsed = (state.callsUsed || 0) + 1;
+  state.maxCalls = limit;
+  state.history = [...(state.history || []), { call: state.callsUsed, tool: toolName, at: new Date().toISOString() }];
+  mkdirSync(dirname(abs), { recursive: true });
+  writeFileSync(abs, JSON.stringify(state, null, 2), 'utf8');
+  return { callsUsed: state.callsUsed, maxCalls: limit, remainingCalls: limit - state.callsUsed };
 }

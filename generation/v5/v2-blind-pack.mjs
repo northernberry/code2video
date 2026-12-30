@@ -23,14 +23,15 @@ const UNIVERSAL_BASELINE_SET = new Set(UNIVERSAL_BASELINES);
 function normalizeForQuoteMatch(str) {
   return String(str || '')
     .toLowerCase()
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .replace(/[‘’“”"'`*_~]/g, '')
     .replace(/[\s\u00a0]+/g, ' ')
-    .replace(/[“”"'`]/g, '')
     .trim();
 }
 
 /**
  * Verify whether a Stage-2 defect's `sourceAnchor` legitimately grounds a blocking (`critical`/`major`) defect.
- * Returns { grounded: true } or { grounded: false, reason: string }.
+ * Fail-closed when `briefText` is missing: never downgrade an `explicit_brief` defect due to absent briefText!
  */
 export function verifySourceAnchor(defect, briefText = '') {
   const anchor = defect?.sourceAnchor;
@@ -49,7 +50,11 @@ export function verifySourceAnchor(defect, briefText = '') {
     if (!quote || quote.length < 3) {
       return { grounded: false, reason: 'EMPTY_OR_TOO_SHORT_BRIEF_QUOTE' };
     }
-    if (!brief || !brief.includes(quote)) {
+    if (!brief) {
+      // Fail-closed: cannot verify against an absent briefText, so preserve blocking severity!
+      return { grounded: true, unverifiedNoBrief: true, anchorType: 'explicit_brief', verbatimQuote: anchor.verbatimQuote };
+    }
+    if (!brief.includes(quote)) {
       return { grounded: false, reason: 'UNGROUNDED_BRIEF_QUOTE' };
     }
     return { grounded: true, anchorType: 'explicit_brief', verbatimQuote: anchor.verbatimQuote };
@@ -295,10 +300,14 @@ export function evaluateLexicographicGate(stage1Report, stage2Audit = null, opti
   const enforceAnchor = options.enforceSourceAnchor === true || (options.enforceSourceAnchor !== false && hasAnyAnchor);
 
   const downgradedDefects = [];
+  let unverifiedNoBriefCount = 0;
   const normalizedS2 = rawNormalized.map((d) => {
     if (!enforceAnchor || (d.severity !== 'critical' && d.severity !== 'major')) return d;
     const chk = verifySourceAnchor(d, briefText);
-    if (chk.grounded) return { ...d, anchorVerified: true };
+    if (chk.grounded) {
+      if (chk.unverifiedNoBrief) unverifiedNoBriefCount++;
+      return { ...d, anchorVerified: !chk.unverifiedNoBrief, unverifiedNoBrief: Boolean(chk.unverifiedNoBrief) };
+    }
     const downgraded = {
       ...d,
       originalSeverity: d.severity,
@@ -342,6 +351,7 @@ export function evaluateLexicographicGate(stage1Report, stage2Audit = null, opti
       minor: s2Min.length,
       unknownSeverity: unknownSev.length,
       sourceAnchorEnforced: enforceAnchor,
+      unverifiedNoBriefCount,
       downgradedCount: downgradedDefects.length,
       downgradedDefects,
       overallVerdict: verdictStr || null,

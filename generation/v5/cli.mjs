@@ -20,7 +20,7 @@ import { scanVideoTextContrast } from './text-contrast.mjs';
 import { normalizeEngine, runEngineSpecificChecks } from './engine-adapters.mjs';
 import { proveMultiTurnLocality } from './locality-proof.mjs';
 import { buildStage2BlindPack, evaluateLexicographicGate, selectHighRiskWindows } from './v2-blind-pack.mjs';
-import { inspectBurst, inspectFrame } from './v2-inspect-tool.mjs';
+import { consumePersistentBudget, inspectBurst, inspectFrame } from './v2-inspect-tool.mjs';
 import { checkImageTextLeak, closeOcrWorker, prepareDiffusionRequest, registerGeneratedAsset } from './diffusion-tool.mjs';
 
 function parseArgs(argv) {
@@ -176,7 +176,9 @@ export async function runVerifyPipeline({
 async function main() {
   const { cmd, flags } = parseArgs(process.argv);
   if (!cmd || cmd === '--help' || cmd === '-h') {
-    console.log('Usage: node generation/v5/cli.mjs <verify-video|verify-project|verify-locality> [flags]');
+    console.log(
+      'Usage: node generation/v5/cli.mjs <verify-video|verify-project|verify-locality|inspect-frame|inspect-burst|diffusion-check|diffusion-register|diffusion-textfree> [flags]'
+    );
     process.exit(0);
   }
 
@@ -187,25 +189,43 @@ async function main() {
     return resolve(flags[name]);
   };
 
+  const optionalExistingFile = (name) => {
+    if (flags[name] === undefined) return null;
+    if (flags[name] === true || !String(flags[name]).trim()) {
+      throw new Error(`Flag --${name} requires a valid file path`);
+    }
+    const abs = resolve(flags[name]);
+    if (!existsSync(abs)) {
+      throw new Error(`--${name} file does not exist: ${abs}`);
+    }
+    return abs;
+  };
+
   if (cmd === 'verify-video' || cmd === 'verify-project') {
     const mp4Path = requireFlag('mp4');
+    if (!existsSync(mp4Path)) throw new Error(`--mp4 file does not exist: ${mp4Path}`);
     const projectDir = cmd === 'verify-project' ? requireFlag('project') : null;
-    const stemsManifestPath = flags.stems ? resolve(flags.stems) : null;
+    if (projectDir && !existsSync(projectDir)) throw new Error(`--project directory does not exist: ${projectDir}`);
+    const stemsManifestPath = optionalExistingFile('stems');
     const declaredCutSecs = flags.cuts ? String(flags.cuts).split(',').map(Number).filter(Number.isFinite) : [];
-    const clipSeams = flags['clip-seams'] ? JSON.parse(readFileSync(resolve(flags['clip-seams']), 'utf8')) : [];
-    const briefText = flags.brief && existsSync(resolve(flags.brief)) ? readFileSync(resolve(flags.brief), 'utf8') : '';
-    const outDir = flags.out ? resolve(flags.out) : null;
+    const clipSeamsPath = optionalExistingFile('clip-seams');
+    const clipSeams = clipSeamsPath ? JSON.parse(readFileSync(clipSeamsPath, 'utf8')) : [];
+    const briefPath = optionalExistingFile('brief');
+    const briefText = briefPath ? readFileSync(briefPath, 'utf8') : '';
+    const outDir = flags.out && flags.out !== true ? resolve(flags.out) : null;
     const stride = flags.stride ? Number(flags.stride) : undefined;
-    const cacheDir = flags.cache ? resolve(flags.cache) : null;
-    const expectedScript = flags['expected-script'] ? readFileSync(resolve(flags['expected-script']), 'utf8') : null;
-    const asrTranscript = flags['asr-transcript'] ? readFileSync(resolve(flags['asr-transcript']), 'utf8') : null;
+    const cacheDir = flags.cache && flags.cache !== true ? resolve(flags.cache) : null;
+    const expectedScriptPath = optionalExistingFile('expected-script');
+    const expectedScript = expectedScriptPath ? readFileSync(expectedScriptPath, 'utf8') : null;
+    const asrTranscriptPath = optionalExistingFile('asr-transcript');
+    const asrTranscript = asrTranscriptPath ? readFileSync(asrTranscriptPath, 'utf8') : null;
+    const geometryIrPath = optionalExistingFile('geometry-ir');
+    const lookdevReportPath = optionalExistingFile('lookdev-report');
+    const diffusionCachePath = optionalExistingFile('diffusion-cache');
 
     let stage2Audit = null;
-    if (flags['v2-audit']) {
-      const v2Path = resolve(flags['v2-audit']);
-      if (!existsSync(v2Path)) {
-        throw new Error(`--v2-audit file does not exist: ${v2Path}`);
-      }
+    const v2Path = optionalExistingFile('v2-audit');
+    if (v2Path) {
       stage2Audit = JSON.parse(readFileSync(v2Path, 'utf8'));
     }
 
@@ -213,9 +233,9 @@ async function main() {
       mp4Path,
       projectDir,
       engine: flags.engine || 'auto',
-      geometryIrPath: flags['geometry-ir'] ? resolve(flags['geometry-ir']) : null,
-      lookdevReportPath: flags['lookdev-report'] ? resolve(flags['lookdev-report']) : null,
-      diffusionCachePath: flags['diffusion-cache'] ? resolve(flags['diffusion-cache']) : null,
+      geometryIrPath,
+      lookdevReportPath,
+      diffusionCachePath,
       floorY: flags['floor-y'] !== undefined ? Number(flags['floor-y']) : null,
       strictEngineChecks: Boolean(flags['strict-engine']),
       enforceSourceAnchor: flags['enforce-anchor'] ? true : undefined,
@@ -270,6 +290,11 @@ async function main() {
   }
 
   if (cmd === 'inspect-frame') {
+    const budget = flags['budget-file']
+      ? consumePersistentBudget(resolve(flags['budget-file']), 'inspect_frame', {
+          maxCalls: flags['max-calls'] ? Number(flags['max-calls']) : 3,
+        })
+      : null;
     const cropBox = flags.crop ? String(flags.crop).split(',').map(Number) : null;
     const res = inspectFrame({
       mp4Path: requireFlag('mp4'),
@@ -278,11 +303,16 @@ async function main() {
       zoom: flags.zoom ? Number(flags.zoom) : 2,
       outPath: requireFlag('out'),
     });
-    console.log(JSON.stringify(res, null, 2));
+    console.log(JSON.stringify(budget ? { ...res, budget } : res, null, 2));
     process.exit(0);
   }
 
   if (cmd === 'inspect-burst') {
+    const budget = flags['budget-file']
+      ? consumePersistentBudget(resolve(flags['budget-file']), 'inspect_burst', {
+          maxCalls: flags['max-calls'] ? Number(flags['max-calls']) : 3,
+        })
+      : null;
     const res = inspectBurst({
       mp4Path: requireFlag('mp4'),
       startSec: Number(flags.start ?? 0),
@@ -290,7 +320,7 @@ async function main() {
       fps: flags.fps ? Number(flags.fps) : 6,
       outDir: requireFlag('out'),
     });
-    console.log(JSON.stringify(res, null, 2));
+    console.log(JSON.stringify(budget ? { ...res, budget } : res, null, 2));
     process.exit(0);
   }
 
