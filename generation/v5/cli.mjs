@@ -1,0 +1,295 @@
+#!/usr/bin/env node
+// Code2Video v5 Unified CLI — Spatiotemporal Compiler & AI-Native Verification Entry Point
+// Commands:
+//   verify-video         --mp4 <path> [--stems <manifest>] [--cuts <s1,s2>] [--brief <file>] [--out <dir>]
+//   verify-project       --project <dir> --mp4 <path> [--stems <manifest>] [--stride <n>] [--out <dir>]
+//   verify-locality      --prev <mp4> --next <mp4> --spec <json> [--out <file>]
+//   diffusion-check      --cache <dir> --spec <json>
+//   diffusion-register   --cache <dir> --spec <json> --image <path> [--id <logicalId>] [--extract-alpha <auto|green|magenta|white>] [--allow-text]
+//   diffusion-textfree   --image <path>
+
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { probeVideo } from './media-utils.mjs';
+import { analyzeTemporalSignal } from './temporal-signal.mjs';
+import { analyzeAudioMixFallback, analyzeAudioStems, loadStemsFromManifest } from './audio-signal.mjs';
+import { scanProjectGeometryStl } from './geometry-stl.mjs';
+import { normalizeEngine, runEngineSpecificChecks } from './engine-adapters.mjs';
+import { proveMultiTurnLocality } from './locality-proof.mjs';
+import { buildStage2BlindPack, evaluateLexicographicGate, selectHighRiskWindows } from './v2-blind-pack.mjs';
+import { checkImageTextLeak, closeOcrWorker, prepareDiffusionRequest, registerGeneratedAsset } from './diffusion-tool.mjs';
+
+function parseArgs(argv) {
+  const cmd = argv[2];
+  const flags = {};
+  for (let i = 3; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const k = a.slice(2);
+      const next = argv[i + 1];
+      if (!next || next.startsWith('--')) {
+        flags[k] = true;
+      } else {
+        flags[k] = next;
+        i++;
+      }
+    }
+  }
+  return { cmd, flags };
+}
+
+export async function runVerifyPipeline({
+  mp4Path,
+  projectDir = null,
+  engine = 'auto',
+  geometryIrPath = null,
+  geometryIrPayload = null,
+  diffusionCachePath = null,
+  floorY = null,
+  strictEngineChecks = false,
+  stemsManifestPath = null,
+  declaredCutSecs = [],
+  clipSeams = [],
+  briefText = '',
+  outDir = null,
+  stride = undefined,
+  cacheDir = null,
+  entryRel = undefined,
+  compositionId = undefined,
+  stage2Audit = null,
+  buildBlindPack = true,
+  expectedScript = null,
+  asrTranscript = null,
+  asrCmd = null,
+}) {
+  const options = { expectedScript, asrTranscript, asrCmd };
+  const requestedEngine = normalizeEngine(engine);
+  const t0 = Date.now();
+  const meta = probeVideo(mp4Path);
+
+  // 1. Universal Temporal signal scan (100% of frames, engine-agnostic)
+  const temporal = analyzeTemporalSignal(mp4Path, { declaredCutSecs, clipSeams });
+
+  // 2. Universal Audio signal scan (Exact STFT stems if manifest provided, else mix fallback)
+  let audio;
+  if (stemsManifestPath && existsSync(stemsManifestPath)) {
+    const stems = loadStemsFromManifest(stemsManifestPath);
+    audio = analyzeAudioStems(stems, {
+      fps: meta.fps,
+      expectedScript: options?.expectedScript,
+      asrTranscript: options?.asrTranscript,
+      asrCmd: options?.asrCmd,
+    });
+  } else if (meta.hasAudio) {
+    audio = analyzeAudioMixFallback(mp4Path);
+  } else {
+    audio = { mode: 'silent', defects: [], transientImpulses: [], asr: { status: 'no_audio' } };
+  }
+
+  // 3. Optional zero-intrusion browser STL geometry scan (when source project directory provided)
+  let geometry = null;
+  if (projectDir && existsSync(projectDir)) {
+    geometry = await scanProjectGeometryStl(projectDir, {
+      stride,
+      cacheDir,
+      entryRel,
+      compositionId,
+      floorY,
+      hookThree: requestedEngine === 'three' || requestedEngine === 'auto',
+    });
+  }
+
+  // 4. Engine-specific adapter checks dispatched cleanly via `--engine`
+  const engineChecks = runEngineSpecificChecks({
+    engine: requestedEngine,
+    geometry,
+    geometryIrPath,
+    geometryIrPayload,
+    diffusionCachePath,
+    floorY,
+    strictEngineChecks,
+  });
+
+  const highRiskWindows = selectHighRiskWindows({
+    temporal,
+    audio,
+    geometry,
+    engineChecks,
+    durationSec: meta.durationSec,
+    topK: 3,
+  });
+
+  let blindPack = null;
+  if (buildBlindPack && outDir) {
+    blindPack = buildStage2BlindPack({
+      mp4Path,
+      briefText,
+      outDir: join(resolve(outDir), 'v2_blind_pack'),
+      highRiskWindows,
+      topK: 3,
+    });
+  }
+
+  const stage1 = {
+    version: 'c2v-v5-stage1-v2',
+    engine: engineChecks.detectedEngine,
+    requestedEngine,
+    elapsedMs: Date.now() - t0,
+    media: meta,
+    temporal,
+    audio,
+    geometry,
+    engineChecks,
+    highRiskWindows,
+    blindPackManifest: blindPack?.manifestPath || null,
+  };
+
+  const gate = evaluateLexicographicGate(stage1, stage2Audit);
+  const report = { ...stage1, gate };
+
+  if (outDir) {
+    mkdirSync(resolve(outDir), { recursive: true });
+    writeFileSync(join(resolve(outDir), 'v5-stage1-report.json'), JSON.stringify(report, null, 2), 'utf8');
+  }
+  return report;
+}
+
+async function main() {
+  const { cmd, flags } = parseArgs(process.argv);
+  if (!cmd || cmd === '--help' || cmd === '-h') {
+    console.log('Usage: node generation/v5/cli.mjs <verify-video|verify-project|verify-locality> [flags]');
+    process.exit(0);
+  }
+
+  const requireFlag = (name) => {
+    if (!flags[name] || flags[name] === true) {
+      throw new Error(`Missing required flag --${name} for command "${cmd}"`);
+    }
+    return resolve(flags[name]);
+  };
+
+  if (cmd === 'verify-video' || cmd === 'verify-project') {
+    const mp4Path = requireFlag('mp4');
+    const projectDir = cmd === 'verify-project' ? requireFlag('project') : null;
+    const stemsManifestPath = flags.stems ? resolve(flags.stems) : null;
+    const declaredCutSecs = flags.cuts ? String(flags.cuts).split(',').map(Number).filter(Number.isFinite) : [];
+    const clipSeams = flags['clip-seams'] ? JSON.parse(readFileSync(resolve(flags['clip-seams']), 'utf8')) : [];
+    const briefText = flags.brief && existsSync(resolve(flags.brief)) ? readFileSync(resolve(flags.brief), 'utf8') : '';
+    const outDir = flags.out ? resolve(flags.out) : null;
+    const stride = flags.stride ? Number(flags.stride) : undefined;
+    const cacheDir = flags.cache ? resolve(flags.cache) : null;
+    const expectedScript = flags['expected-script'] ? readFileSync(resolve(flags['expected-script']), 'utf8') : null;
+    const asrTranscript = flags['asr-transcript'] ? readFileSync(resolve(flags['asr-transcript']), 'utf8') : null;
+
+    let stage2Audit = null;
+    if (flags['v2-audit']) {
+      const v2Path = resolve(flags['v2-audit']);
+      if (!existsSync(v2Path)) {
+        throw new Error(`--v2-audit file does not exist: ${v2Path}`);
+      }
+      stage2Audit = JSON.parse(readFileSync(v2Path, 'utf8'));
+    }
+
+    const report = await runVerifyPipeline({
+      mp4Path,
+      projectDir,
+      engine: flags.engine || 'auto',
+      geometryIrPath: flags['geometry-ir'] ? resolve(flags['geometry-ir']) : null,
+      diffusionCachePath: flags['diffusion-cache'] ? resolve(flags['diffusion-cache']) : null,
+      floorY: flags['floor-y'] !== undefined ? Number(flags['floor-y']) : null,
+      strictEngineChecks: Boolean(flags['strict-engine']),
+      stemsManifestPath,
+      declaredCutSecs,
+      clipSeams,
+      briefText,
+      outDir,
+      stride,
+      cacheDir,
+      entryRel: flags.entry,
+      compositionId: flags.comp,
+      stage2Audit,
+      expectedScript,
+      asrTranscript,
+      buildBlindPack: flags['no-pack'] ? false : Boolean(outDir),
+    });
+
+    console.log(JSON.stringify({
+      elapsedMs: report.elapsedMs,
+      engine: report.engine,
+      gate: report.gate,
+      temporalDefects: report.temporal.defects,
+      audioDefects: report.audio.defects,
+      geometryDefects: report.geometry?.defects || [],
+      engineDefects: report.engineChecks?.defects || [],
+      highRiskWindows: report.highRiskWindows,
+      blindPackManifest: report.blindPackManifest,
+    }, null, 2));
+    // Enforce full lexicographic gate whenever --v2-audit or --require-v2 is specified!
+    const ok = (flags['v2-audit'] || flags['require-v2']) ? report.gate.passed : report.gate.tier1.passed;
+    process.exit(ok ? 0 : 1);
+  }
+
+  if (cmd === 'verify-locality') {
+    const spec = JSON.parse(readFileSync(requireFlag('spec'), 'utf8'));
+    const res = proveMultiTurnLocality({
+      prevMp4Path: requireFlag('prev'),
+      nextMp4Path: requireFlag('next'),
+      untouchedSections: spec.untouchedSections || [],
+      prevAssetCachePath: spec.prevAssetCachePath || null,
+      nextAssetCachePath: spec.nextAssetCachePath || null,
+      untouchedAssetIds: spec.untouchedAssetIds || [],
+      prevStemsManifestPath: spec.prevStemsManifestPath || null,
+      nextStemsManifestPath: spec.nextStemsManifestPath || null,
+      maxMad: spec.maxMad ?? 0.005,
+    });
+    if (flags.out) writeFileSync(resolve(flags.out), JSON.stringify(res, null, 2), 'utf8');
+    console.log(JSON.stringify(res, null, 2));
+    process.exit(res.passed ? 0 : 1);
+  }
+
+  if (cmd === 'diffusion-check') {
+    const spec = JSON.parse(readFileSync(requireFlag('spec'), 'utf8'));
+    const res = prepareDiffusionRequest({ ...spec, cacheDir: requireFlag('cache') });
+    console.log(JSON.stringify(res, null, 2));
+    process.exit(res.cacheHit ? 0 : 10);
+  }
+
+  if (cmd === 'diffusion-register') {
+    try {
+      const spec = JSON.parse(readFileSync(requireFlag('spec'), 'utf8'));
+      const rec = await registerGeneratedAsset({
+        cacheDir: requireFlag('cache'),
+        logicalId: flags.id || spec.logicalId,
+        spec,
+        sourceImagePath: requireFlag('image'),
+        verifyTextFree: true,
+        strictTextFree: !flags['allow-text'],
+        extractAlpha: flags['extract-alpha'] || spec.extractAlpha || null,
+      });
+      console.log(JSON.stringify(rec, null, 2));
+      process.exit(0);
+    } finally {
+      await closeOcrWorker();
+    }
+  }
+
+  if (cmd === 'diffusion-textfree') {
+    try {
+      const report = await checkImageTextLeak(requireFlag('image'));
+      console.log(JSON.stringify(report, null, 2));
+      process.exit(report.clean ? 0 : 1);
+    } finally {
+      await closeOcrWorker();
+    }
+  }
+
+  throw new Error(`Unknown command: ${cmd}`);
+}
+
+const isDirectRun = process.argv[1] && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname);
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(2);
+  });
+}

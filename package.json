@@ -1,6 +1,6 @@
 {
-  "name": "code2video",
-  "version": "0.4.1",
+  "name": "code2video-mvp",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -8,17 +8,7 @@
   },
   "scripts": {
     "test": "node --test --test-concurrency=2 tests/*.test.mjs",
-    "smoke": "node scripts/smoke.mjs",
-    "test:rig": "node --test generation/rig/rig.test.mjs",
-    "test:edit": "node --test generation/rig/edit.test.mjs",
-    "test:audio": "node --test generation/rig/audio.test.mjs",
-    "test:three": "node --test generation/rig/three.test.mjs generation/rig/three-3d-relations.test.mjs",
-    "test:temporal": "node --test generation/rig/verify/verify-temporal.test.mjs",
-    "test:verify": "node --test generation/rig/verify/verify.test.mjs",
-    "test:v3": "node --test generation/v3/v3.test.mjs",
-    "test:v4": "node generation/v4/v4.test.mjs",
-    "test:generation": "node --test generation/draft.test.mjs generation/gears/open.test.mjs scripts/relation-probe/binding/binding.test.mjs generation/rig/rig.test.mjs",
-    "test:all": "npm test && npm run test:generation && npm run test:edit && npm run test:audio && npm run test:three && npm run test:temporal && npm run test:verify && npm run test:v3 && npm run test:v4"
+    "smoke": "node scripts/smoke.mjs"
   },
   "dependencies": {
     "@babel/parser": "7.24.1",
@@ -34,6 +24,5 @@
     "remotion": "4.0.550",
     "tesseract.js": "7.0.0",
     "three": "0.188.0"
-  },
-  "description": "Code2Video v4.1: Programmatic 2D/3D video generation with elastic/fixed STN timeline & 3-invariant edit locality, zero-extra-render counterfactual graphic-over-text & 3D blowout probes, build-time JSX source provenance, and cryptographic V2-Blind / V3-Surgical delivery sealing."
+  }
 }

@@ -42,6 +42,7 @@ function __c2vInstallWebGLHook(OrigWebGLRenderer) {
     const pm = vpMat.elements;
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     let minNdcZ = Infinity, maxNdcZ = -Infinity, behindCount = 0;
+    let worldMinY = Infinity, worldMaxY = -Infinity;
     for (let i = 0; i < 8; i++) {
       const lx = (i & 1) ? mx.x : mn.x;
       const ly = (i & 2) ? mx.y : mn.y;
@@ -50,6 +51,9 @@ function __c2vInstallWebGLHook(OrigWebGLRenderer) {
       const wy = wm[1] * lx + wm[5] * ly + wm[9] * lz + wm[13];
       const wz = wm[2] * lx + wm[6] * ly + wm[10] * lz + wm[14];
       const ww = wm[3] * lx + wm[7] * ly + wm[11] * lz + wm[15] || 1;
+      const wyNorm = wy / ww;
+      if (wyNorm < worldMinY) worldMinY = wyNorm;
+      if (wyNorm > worldMaxY) worldMaxY = wyNorm;
       const cx = pm[0] * wx + pm[4] * wy + pm[8] * wz + pm[12] * ww;
       const cy = pm[1] * wx + pm[5] * wy + pm[9] * wz + pm[13] * ww;
       const cz = pm[2] * wx + pm[6] * wy + pm[10] * wz + pm[14] * ww;
@@ -83,6 +87,8 @@ function __c2vInstallWebGLHook(OrigWebGLRenderer) {
       nearClipped: behindCount > 0 && behindCount < 8,
       allBehindCamera: behindCount === 8,
       minNdcZ: +minNdcZ.toFixed(4),
+      worldMinY: Number.isFinite(worldMinY) ? +worldMinY.toFixed(4) : null,
+      worldMaxY: Number.isFinite(worldMaxY) ? +worldMaxY.toFixed(4) : null,
     };
   }
 
@@ -226,6 +232,8 @@ function __c2vInstallWebGLHook(OrigWebGLRenderer) {
                 margins: proj.margins,
                 areaRatio: +(area / stageArea).toFixed(4),
                 nearClipped: proj.nearClipped,
+                worldMinY: proj.worldMinY,
+                worldMaxY: proj.worldMaxY,
                 frustumClipped: !isBackdrop && !approxBounds && (
                   proj.margins.left < -4 || proj.margins.right < -4 || proj.margins.top < -4 || proj.margins.bottom < -4
                 ),
