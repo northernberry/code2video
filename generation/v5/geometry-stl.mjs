@@ -31,14 +31,24 @@ export function evaluateFrameGeometryStl(frameSnap, options = {}) {
     svgNans = [],
     subjects = [],
     hudPanels = [],
+    stackRelations = null,
   } = frameSnap;
   const textOverlapThreshold = options.textOverlapRatio ?? 0.14;
   const minPenetrationPx = options.minPenetrationPx ?? 2.5;
   const subjectClipTolPx = options.subjectClipTolerancePx ?? 4.0;
-  const hudOverlapRatio = options.hudOverlapRatio ?? 0.14;
+  const hudSubjectAreaRatio = options.hudSubjectAreaRatio ?? 0.15;
   const groundPenetrationTol = options.groundPenetrationTol ?? 0.015;
   const findings = [];
   let minMarginPx = Infinity;
+  const frameArea = Math.max(1, width * height);
+
+  const boxInterArea = (a, b) => {
+    const ix0 = Math.max(a[0], b[0]);
+    const iy0 = Math.max(a[1], b[1]);
+    const ix1 = Math.min(a[0] + a[2], b[0] + b[2]);
+    const iy1 = Math.min(a[1] + a[3], b[1] + b[3]);
+    return Math.max(0, ix1 - ix0) * Math.max(0, iy1 - iy0);
+  };
 
   // 1. Viewport safe-edge text clipping
   for (const t of texts) {
@@ -63,13 +73,22 @@ export function evaluateFrameGeometryStl(frameSnap, options = {}) {
     }
   }
 
-  // Helper: Painter's Algorithm opaque pill check — if an opaque filled container sits between
-  // an earlier line/shape and the text (obsZ < pillZ < textZ), the obstacle is completely painted over!
-  const isOccludedByOpaquePill = (obsZ, textObj) => {
+  // Helper: Painter's Algorithm opaque pill check — checks BOTH opaque SVG shapes AND opaque HTML HUD cards
+  // sitting between an earlier line/shape and the text (obsZ < pillZ < textZ), plus true Blink compositor stack relations!
+  const isOccludedByOpaquePill = (obsZ, textObj, stackRel = null) => {
+    if (stackRel === 'backed_by_opaque_container') return true;
+    if (stackRel === 'obs_in_front') return false;
     if (obsZ >= textObj.zIndex) return false;
     for (const pill of shapes) {
       if (pill.isBackground || (pill.fillAlpha ?? 1) < 0.82) continue;
       if (pill.zIndex > obsZ && pill.zIndex < textObj.zIndex && isEnclosingContainer(pill.box, textObj.box, 3.0)) {
+        return true;
+      }
+    }
+    for (const hud of hudPanels) {
+      if ((hud.bgAlpha ?? 0.85) < 0.78) continue;
+      const hudZ = hud.zIndex ?? textObj.zIndex;
+      if (hudZ > obsZ && hudZ <= textObj.zIndex && isEnclosingContainer(hud.box, textObj.box, 3.0)) {
         return true;
       }
     }
@@ -110,7 +129,8 @@ export function evaluateFrameGeometryStl(frameSnap, options = {}) {
   }
 
   // 3. Text-vs-Foreground-Line/Stroke exact polyline intersection
-  for (const t of texts) {
+  for (let ti = 0; ti < texts.length; ti++) {
+    const t = texts[ti];
     // Shrink text box by 1.5px interior margin so border-touching decorative underlines don't false-fire
     const innerBox = [
       t.box[0] + 1.5,
@@ -118,10 +138,12 @@ export function evaluateFrameGeometryStl(frameSnap, options = {}) {
       Math.max(1, t.box[2] - 3),
       Math.max(1, t.box[3] - 3),
     ];
-    for (const ln of lines) {
+    for (let li = 0; li < lines.length; li++) {
+      const ln = lines[li];
       if (ln.isBackgroundGrid) continue;
       if (isCrossTransitionLayer(t, ln)) continue;
-      if (isOccludedByOpaquePill(ln.zIndex ?? 0, t)) continue;
+      const rel = stackRelations?.textLine?.[`${ti}:${li}`] || null;
+      if (isOccludedByOpaquePill(ln.zIndex ?? 0, t, rel)) continue;
       // Skip small decorative underline/leader ticks strictly outside text center
       let worstLineMargin = Infinity;
       let hitSpan = 0;
@@ -150,34 +172,32 @@ export function evaluateFrameGeometryStl(frameSnap, options = {}) {
     }
   }
 
-  // 4. Text-vs-Foreground-Non-Container-Shape collision (e.g. rotating beam/bar straddling an annotation label)
-  for (const t of texts) {
-    for (const sh of shapes) {
+  // 4. Text-vs-Foreground-Non-Container-Shape collision (distinguishes true foreground occlusion from backing surfaces!)
+  for (let ti = 0; ti < texts.length; ti++) {
+    const t = texts[ti];
+    for (let si = 0; si < shapes.length; si++) {
+      const sh = shapes[si];
       if (sh.isBackground) continue;
       if (isCrossTransitionLayer(t, sh)) continue;
-      if (isOccludedByOpaquePill(sh.zIndex ?? 0, t)) continue;
+      const rel = stackRelations?.textShape?.[`${ti}:${si}`] || null;
+      if (isOccludedByOpaquePill(sh.zIndex ?? 0, t, rel)) continue;
 
-      // General diagram node/badge label rule: a compact label centered strictly inside a filled
-      // shape rendered behind it (e.g. flowchart node, bar label, state badge) is intentional.
+      const obsInFront = rel === 'obs_in_front' ? true : rel === 'text_in_front' ? false : sh.zIndex > t.zIndex;
+      const isOpaqueForegroundCover = obsInFront && (sh.fillAlpha ?? 1) >= 0.25;
+
+      // For non-polygon shapes (e.g. circles/ellipses/paths without polygon vertices), excuse enclosing filled backing surfaces behind text
       if (
-        (sh.tag === 'rect' || sh.tag === 'path' || sh.tag === 'polygon') &&
-        sh.zIndex < t.zIndex &&
-        (sh.fillAlpha ?? 1) >= 0.35 &&
-        t.text.length <= 6 &&
-        t.box[2] <= sh.box[2] + 6 &&
-        t.box[3] <= sh.box[3] + 10
+        !(sh.polygon && sh.polygon.length >= 3) &&
+        !obsInFront &&
+        (sh.fillAlpha ?? 1) >= 0.25 &&
+        isEnclosingContainer(sh.box, t.box, 4.0)
       ) {
-        const tcx = t.box[0] + t.box[2] * 0.5;
-        const tcy = t.box[1] + t.box[3] * 0.5;
-        const scx = sh.box[0] + sh.box[2] * 0.5;
-        const scy = sh.box[1] + sh.box[3] * 0.5;
-        if (Math.abs(tcx - scx) <= 10 && Math.abs(tcy - scy) <= 10) continue;
+        continue;
       }
 
       let collides = false;
       let margin = signedBoxMargin(t.box, sh.box);
       let overlap = boxOverlapRatio(t.box, sh.box);
-      const isOpaqueForegroundCover = sh.zIndex > t.zIndex && (sh.fillAlpha ?? 1) >= 0.25;
 
       if (sh.polygon && sh.polygon.length >= 3) {
         const corners = [
@@ -198,6 +218,7 @@ export function evaluateFrameGeometryStl(frameSnap, options = {}) {
           return inside;
         };
         const insideCount = corners.filter((c) => pip(c, sh.polygon)).length;
+        const centerInside = pip(corners[4], sh.polygon);
         let edgeCut = false;
         let edgeWorstMargin = Infinity;
         for (let i = 0; i < sh.polygon.length; i++) {
@@ -209,7 +230,17 @@ export function evaluateFrameGeometryStl(frameSnap, options = {}) {
             if (r.marginPx < edgeWorstMargin) edgeWorstMargin = r.marginPx;
           }
         }
-        // Only excuse enclosing container when shape is painted BEHIND the text (never excuse opaque foreground cover!)
+        // Legitimate backing surface behind text (e.g. 3D prism <polygon> face holding "DESIGNER" even when slightly foreshortened):
+        // never excuses narrow bars slicing through text (edgeCut + height < 1.25x text height) or opaque foreground covers!
+        const isBackingPolygonFace =
+          !obsInFront &&
+          (sh.fillAlpha ?? 1) >= 0.25 &&
+          centerInside &&
+          sh.box[2] >= t.box[2] * 0.95 &&
+          sh.box[3] >= t.box[3] * 1.25 &&
+          ((insideCount === 5 && !edgeCut) || (sh.tag === 'polygon' && insideCount >= 3));
+        if (isBackingPolygonFace) continue;
+
         if (insideCount === 5 && !edgeCut) {
           if (!isOpaqueForegroundCover) continue;
           collides = true;
@@ -217,7 +248,6 @@ export function evaluateFrameGeometryStl(frameSnap, options = {}) {
           margin = -Math.min(t.box[2], t.box[3]) * 0.5;
         } else {
           collides = edgeCut || (insideCount >= 1 && insideCount <= 4);
-          // Compute true polygon-based overlap & penetration (not bloated diagonal AABB!)
           overlap = insideCount / 5;
           if (edgeCut) margin = edgeWorstMargin;
           else if (insideCount > 0) margin = Math.max(-Math.min(t.box[2], t.box[3]) * 0.5, margin);
@@ -242,6 +272,7 @@ export function evaluateFrameGeometryStl(frameSnap, options = {}) {
           timeSec,
           marginPx: Number(margin.toFixed(1)),
           overlapRatio: Number(overlap.toFixed(3)),
+          obsInFront,
           entityA: `text:"${t.text}"`,
           entityB: sh.label || `svg:${sh.tag}`,
           boxA: t.box,
@@ -323,28 +354,78 @@ export function evaluateFrameGeometryStl(frameSnap, options = {}) {
       }
     }
 
-    // 6c. Foreground HUD panel occluding primary scene subject
+    // 6c. Foreground HUD panel occluding primary scene subject (measured against SUBJECT area, not minArea!)
     const clampedBox = subj.box || rawBox;
-    for (const hud of hudPanels) {
-      if (!hud?.box) continue;
-      const margin = signedBoxMargin(hud.box, clampedBox);
-      if (margin <= -minPenetrationPx) {
-        const ratio = boxOverlapRatio(hud.box, clampedBox);
-        if (ratio >= hudOverlapRatio) {
+    const subjArea = Math.max(1, clampedBox[2] * clampedBox[3]);
+    if (subjArea / frameArea <= 0.35) {
+      const subjCx = clampedBox[0] + clampedBox[2] * 0.5;
+      const subjCy = clampedBox[1] + clampedBox[3] * 0.5;
+      for (const hud of hudPanels) {
+        if (!hud?.box) continue;
+        const inter = boxInterArea(hud.box, clampedBox);
+        if (inter <= 0) continue;
+        const coverFrac = inter / subjArea;
+        const centroidInside =
+          subjCx >= hud.box[0] && subjCx <= hud.box[0] + hud.box[2] &&
+          subjCy >= hud.box[1] && subjCy <= hud.box[1] + hud.box[3];
+        if (coverFrac >= hudSubjectAreaRatio || centroidInside) {
+          const margin = signedBoxMargin(hud.box, clampedBox);
           findings.push({
             code: 'STL_HUD_OCCLUDES_SUBJECT',
-            severity: ratio >= 0.28 ? 'major' : 'minor',
+            severity: coverFrac >= 0.25 || centroidInside ? 'major' : 'minor',
             frame,
             timeSec,
             marginPx: Number(margin.toFixed(1)),
-            overlapRatio: Number(ratio.toFixed(3)),
+            overlapRatio: Number(coverFrac.toFixed(3)),
             entityA: `hud:${hud.label || 'panel'}`,
             entityB: `subject:${subj.id || subj.name || 'unnamed'}`,
             boxA: hud.box,
             boxB: clampedBox,
-            message: `HUD "${hud.label || 'panel'}" overlaps subject "${subj.id || subj.name}" (${(ratio * 100).toFixed(0)}%) at f${frame} (${timeSec}s).`,
+            message: `HUD "${hud.label || 'panel'}" occludes ${(coverFrac * 100).toFixed(0)}% of subject "${subj.id || subj.name}" at f${frame} (${timeSec}s).`,
           });
         }
+      }
+    }
+  }
+
+  // 7. v5.3: Opaque HUD panel (HTML or pure-SVG pill enclosing text) occluding foreground data/orbit curves
+  for (let hi = 0; hi < hudPanels.length; hi++) {
+    const hud = hudPanels[hi];
+    if (!hud?.box || hud.box[2] < 24 || hud.box[3] < 20) continue;
+    // Inset HUD box by 6px so axis ticks or chart borders grazing the edge don't false-fire
+    const shrunkHud = [hud.box[0] + 6, hud.box[1] + 6, Math.max(1, hud.box[2] - 12), Math.max(1, hud.box[3] - 12)];
+    for (let li = 0; li < lines.length; li++) {
+      const ln = lines[li];
+      if (ln.isBackgroundGrid || !ln.segments?.length) continue;
+      if (isCrossTransitionLayer(hud, ln)) continue;
+      if ((ln.areaRatio ?? 0) > 0.35) continue;
+      const rel = stackRelations?.hudLine?.[`${hi}:${li}`] || null;
+      if (rel === 'line_in_front' || rel === 'descendant_self') continue;
+      if (rel === null && typeof hud.zIndex === 'number' && typeof ln.zIndex === 'number' && hud.zIndex < ln.zIndex) continue;
+
+      let totalLen = 0;
+      let hitSpan = 0;
+      let worstMargin = Infinity;
+      for (const seg of ln.segments) {
+        totalLen += Math.hypot(seg[1][0] - seg[0][0], seg[1][1] - seg[0][1]);
+        const r = segmentVsBox(seg[0], seg[1], shrunkHud, ln.strokeWidth || 1);
+        if (r.intersects) hitSpan += r.spanPx;
+        if (r.marginPx < worstMargin) worstMargin = r.marginPx;
+      }
+      const minSpan = Math.max(24, totalLen * 0.18);
+      if (totalLen >= 30 && hitSpan >= minSpan) {
+        findings.push({
+          code: 'STL_HUD_OCCLUDES_CURVE',
+          severity: 'major',
+          frame,
+          timeSec,
+          marginPx: Number((Number.isFinite(worstMargin) ? worstMargin : -6).toFixed(1)),
+          hitSpanPx: Number(hitSpan.toFixed(1)),
+          entityA: `hud:${hud.label || 'panel'}`,
+          entityB: ln.label || `svg:${ln.tag}`,
+          boxA: hud.box,
+          message: `HUD "${hud.label || 'panel'}" occludes foreground curve ${ln.label || ln.tag} (${hitSpan.toFixed(0)}px / ${totalLen.toFixed(0)}px covered) at f${frame} (${timeSec}s).`,
+        });
       }
     }
   }
@@ -426,8 +507,13 @@ async function extractBrowserGeometryFrame(page, frame, fps, width, height) {
     };
 
     const isClippedOut = (el, box) => {
-      let x0 = box[0], y0 = box[1], x1 = box[0] + box[2], y1 = box[1] + box[3];
-      const origArea = Math.max(1, box[2] * box[3]);
+      const padX = box[2] < 1 ? 0.5 : 0;
+      const padY = box[3] < 1 ? 0.5 : 0;
+      let x0 = box[0] - padX;
+      let y0 = box[1] - padY;
+      let x1 = box[0] + box[2] + padX;
+      let y1 = box[1] + box[3] + padY;
+      const origArea = Math.max(1e-6, (x1 - x0) * (y1 - y0));
       let cur = el.parentElement;
       while (cur && cur !== document.documentElement) {
         const cs = getComputedStyle(cur);
@@ -475,6 +561,7 @@ async function extractBrowserGeometryFrame(page, frame, fps, width, height) {
     };
 
     const texts = [];
+    const textEls = [];
     const seenTextNodes = new Set();
 
     // 1A. SVG <text> nodes
@@ -500,6 +587,7 @@ async function extractBrowserGeometryFrame(page, frame, fps, width, height) {
         layerId: getTransitionLayerId(el),
         groupId: el.parentElement?.getAttribute('data-c2v-text-group') || null,
       });
+      textEls.push(el);
       seenTextNodes.add(el);
     }
 
@@ -535,12 +623,15 @@ async function extractBrowserGeometryFrame(page, frame, fps, width, height) {
           layerId,
           groupId: grpId,
         });
+        textEls.push(parent);
       }
     }
 
     // 2. Foreground SVG strokes/lines and non-background shapes
     const lines = [];
+    const lineEls = [];
     const shapes = [];
+    const shapeEls = [];
     const bones = [];
     const svgNans = [];
 
@@ -598,9 +689,17 @@ async function extractBrowserGeometryFrame(page, frame, fps, width, height) {
         const segLen = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
         const isAxisAligned = Math.abs(p1[0] - p0[0]) < 1.5 || Math.abs(p1[1] - p0[1]) < 1.5;
         const isBackgroundGrid = strokeAlpha < 0.35 && strokeWidth <= 1.5 && segLen > Math.min(W, H) * 0.35;
+        const lineBox = [
+          +(Math.min(p0[0], p1[0]) - strokeWidth * 0.5).toFixed(1),
+          +(Math.min(p0[1], p1[1]) - strokeWidth * 0.5).toFixed(1),
+          +(Math.abs(p1[0] - p0[0]) + strokeWidth).toFixed(1),
+          +(Math.abs(p1[1] - p0[1]) + strokeWidth).toFixed(1),
+        ];
         lines.push({
           tag,
           label,
+          box: lineBox,
+          areaRatio,
           strokeWidth,
           strokeColor: cs.stroke,
           segLen,
@@ -611,6 +710,7 @@ async function extractBrowserGeometryFrame(page, frame, fps, width, height) {
           zIndex: zIdx,
           layerId,
         });
+        lineEls.push(el);
         continue;
       }
 
@@ -628,7 +728,8 @@ async function extractBrowserGeometryFrame(page, frame, fps, width, height) {
               const segs = [];
               for (let k = 0; k < pts.length - 1; k++) segs.push([pts[k], pts[k + 1]]);
               const isBackgroundGrid = strokeAlpha < 0.32 && strokeWidth <= 1.5 && areaRatio > 0.35;
-              lines.push({ tag, label, strokeWidth, isBackgroundGrid, segments: segs, zIndex: zIdx, layerId });
+              lines.push({ tag, label, box, areaRatio, strokeWidth, isBackgroundGrid, segments: segs, zIndex: zIdx, layerId });
+              lineEls.push(el);
             }
           } catch {}
         }
@@ -664,6 +765,7 @@ async function extractBrowserGeometryFrame(page, frame, fps, width, height) {
           }
         }
         shapes.push({ tag, label, box, polygon, strokeWidth, fillAlpha, zIndex: zIdx, layerId, isBackground: false });
+        shapeEls.push(el);
       }
     }
 
@@ -688,24 +790,190 @@ async function extractBrowserGeometryFrame(page, frame, fps, width, height) {
       ? { active: true, passCount: td.passCount, meshCount: td.meshes?.length || 0, meshes: td.meshes || [] }
       : null;
 
-    // Detect explicit HUD overlay cards (semi-opaque positioned containers holding text)
-    const hudPanels = [];
-    for (const el of document.querySelectorAll('div, section, aside, header, footer')) {
+    // Detect explicit HUD overlay cards (semi-opaque positioned HTML containers + opaque SVG pills enclosing text)
+    const rawHudCandidates = [];
+    for (const el of root.querySelectorAll('div, section, aside, header, footer')) {
+      const op = cumOpacity(el);
+      if (op < 0.15) continue;
       const cs = getComputedStyle(el);
-      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.15) continue;
-      const bgAlpha = parseAlpha(cs.backgroundColor);
-      const borderAlpha = parseAlpha(cs.borderColor);
-      if (bgAlpha < 0.45 && borderAlpha < 0.35) continue;
+      const effBgAlpha = parseAlpha(cs.backgroundColor) * op;
+      if (effBgAlpha < 0.60) continue;
       const r = el.getBoundingClientRect();
-      if (r.width < 60 || r.height < 26) continue;
-      const areaR = (r.width * r.height) / Math.max(1, W * H);
-      if (areaR > 0.32) continue;
+      if (r.width < 48 || r.height < 22) continue;
+      const box = toRelBox(r);
+      if (isClippedOut(el, box)) continue;
+      const areaR = (box[2] * box[3]) / Math.max(1, W * H);
+      if (areaR < 0.01 || areaR > 0.22) continue;
       const txt = (el.innerText || '').trim();
       if (!txt) continue;
-      hudPanels.push({
+      rawHudCandidates.push({
+        el,
         label: txt.split('\n')[0].slice(0, 32),
-        box: [+r.left.toFixed(1), +r.top.toFixed(1), +r.width.toFixed(1), +r.height.toFixed(1)],
+        box,
+        bgAlpha: +effBgAlpha.toFixed(2),
+        zIndex: getZ(el),
+        layerId: getTransitionLayerId(el),
       });
+    }
+    // Filter out outer flex/grid wrapper containers that strictly enclose a smaller qualifying HUD card
+    const hudPanels = [];
+    const hudEls = [];
+    for (const cand of rawHudCandidates) {
+      const wrapsSmallerCard = rawHudCandidates.some((other) => other.el !== cand.el && cand.el.contains(other.el));
+      if (wrapsSmallerCard) continue;
+      hudPanels.push({ label: cand.label, box: cand.box, bgAlpha: cand.bgAlpha, zIndex: cand.zIndex, layerId: cand.layerId });
+      hudEls.push(cand.el);
+    }
+    // Also promote opaque SVG pill containers (fillAlpha >= 0.78, areaRatio in [0.01, 0.22]) enclosing >=1 text
+    // so pure-SVG HUD cards (e.g. P06) occluding orbit curves are caught by Section 7 instead of falling into a blind spot!
+    for (let si = 0; si < shapes.length; si++) {
+      const sh = shapes[si];
+      if (sh.isBackground || (sh.fillAlpha ?? 0) < 0.78) continue;
+      const areaR = (sh.box[2] * sh.box[3]) / Math.max(1, W * H);
+      if (areaR < 0.01 || areaR > 0.22) continue;
+      const innerTxt = texts.find(
+        (t) => t.zIndex >= sh.zIndex &&
+          sh.box[0] <= t.box[0] + 4 && sh.box[1] <= t.box[1] + 4 &&
+          sh.box[0] + sh.box[2] >= t.box[0] + t.box[2] - 4 && sh.box[1] + sh.box[3] >= t.box[1] + t.box[3] - 4
+      );
+      if (!innerTxt) continue;
+      hudPanels.push({
+        label: innerTxt.text.slice(0, 32),
+        box: sh.box,
+        bgAlpha: +Number(sh.fillAlpha).toFixed(2),
+        zIndex: sh.zIndex,
+        layerId: sh.layerId,
+        isSvgPill: true,
+      });
+      hudEls.push(shapeEls[si]);
+    }
+
+    // v5.3: True Blink compositor stacking order via document.elementsFromPoint() ONLY on 2D-intersecting pairs
+    // Fixes HTML z-index vs SVG DOM-order inversion without fragile manual CSS stacking context parsing!
+    const stackRelations = { textShape: {}, textLine: {}, hudLine: {} };
+    const boxesOverlap2d = (a, b) =>
+      a && b && a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1];
+    const sampleInterPoints = (a, b) => {
+      const ix0 = Math.max(a[0], b[0]);
+      const iy0 = Math.max(a[1], b[1]);
+      const ix1 = Math.min(a[0] + a[2], b[0] + b[2]);
+      const iy1 = Math.min(a[1] + a[3], b[1] + b[3]);
+      if (ix1 <= ix0 || iy1 <= iy0) return [];
+      const cx = (ix0 + ix1) * 0.5;
+      const cy = (iy0 + iy1) * 0.5;
+      const qx0 = ix0 + (ix1 - ix0) * 0.25;
+      const qx1 = ix0 + (ix1 - ix0) * 0.75;
+      const qy0 = iy0 + (iy1 - iy0) * 0.25;
+      const qy1 = iy0 + (iy1 - iy0) * 0.75;
+      return [[cx, cy], [qx0, qy0], [qx1, qy1], [qx0, qy1], [qx1, qy0]];
+    };
+    // For thin 1-3px SVG strokes, clip segments into boxA and sample midpoints right ON the stroke!
+    const sampleLineStrokePoints = (boxA, ln) => {
+      const pts = [];
+      const x0 = boxA[0], y0 = boxA[1], x1 = boxA[0] + boxA[2], y1 = boxA[1] + boxA[3];
+      for (const seg of ln.segments || []) {
+        const [p0, p1] = seg;
+        const dx = p1[0] - p0[0], dy = p1[1] - p0[1];
+        let t0 = 0, t1 = 1;
+        const clip = (p, q) => {
+          if (p === 0) return q >= 0;
+          const r = q / p;
+          if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+          else { if (r < t0) return false; if (r < t1) t1 = r; }
+          return true;
+        };
+        if (clip(-dx, p0[0] - x0) && clip(dx, x1 - p0[0]) && clip(-dy, p0[1] - y0) && clip(dy, y1 - p0[1])) {
+          if (t0 === 0 && pts.length < 6) pts.push([p0[0], p0[1]]);
+          const tm = (t0 + t1) * 0.5;
+          if (pts.length < 6) pts.push([p0[0] + dx * tm, p0[1] + dy * tm]);
+          if (t1 === 1 && pts.length < 6) pts.push([p1[0], p1[1]]);
+          if (pts.length >= 6) break;
+        }
+      }
+      return pts;
+    };
+    const isOpaqueBackingBetween = (midEl, textBox) => {
+      if (!midEl || midEl === root || midEl === document.body || midEl === document.documentElement) return false;
+      const tag = (midEl.tagName || '').toLowerCase();
+      if (tag === 'svg' || tag === 'g' || tag === 'text' || tag === 'tspan') return false;
+      const op = cumOpacity(midEl);
+      if (op < 0.78) return false;
+      const cs = getComputedStyle(midEl);
+      const isSvg = midEl.namespaceURI === 'http://www.w3.org/2000/svg';
+      const alpha = isSvg ? parseAlpha(cs.fill) * parseFloat(cs.fillOpacity || '1') * op : parseAlpha(cs.backgroundColor) * op;
+      if (alpha < 0.78) return false;
+      const mr = toRelBox(midEl.getBoundingClientRect());
+      return mr[0] <= textBox[0] + 4 && mr[1] <= textBox[1] + 4 &&
+        mr[0] + mr[2] >= textBox[0] + textBox[2] - 4 && mr[1] + mr[3] >= textBox[1] + textBox[3] - 4;
+    };
+
+    const peStyle = document.createElement('style');
+    peStyle.id = '__c2v_v53_pe__';
+    peStyle.textContent = '*, svg * { pointer-events: auto !important; }';
+    document.head.appendChild(peStyle);
+    try {
+      const resolvePairStack = (elA, boxA, elB, boxB, checkBacking, extraPts = []) => {
+        if (elA === elB || elA.contains(elB) || elB.contains(elA)) return null;
+        const pts = extraPts.length > 0 ? [...extraPts, ...sampleInterPoints(boxA, boxB).slice(0, 2)] : sampleInterPoints(boxA, boxB);
+        let sawBInFront = false;
+        let sawAInFront = false;
+        let sawOpaqueBacking = false;
+        for (const [px, py] of pts) {
+          const stack = document.elementsFromPoint(rootRect.left + px, rootRect.top + py);
+          const idxA = stack.findIndex((s) => s === elA || elA.contains(s));
+          const idxB = stack.findIndex((s) => s === elB || elB.contains(s));
+          if (idxA >= 0 && idxB >= 0 && idxA !== idxB) {
+            if (idxB < idxA) {
+              sawBInFront = true;
+            } else {
+              sawAInFront = true;
+              if (checkBacking) {
+                for (let k = idxA + 1; k < idxB; k++) {
+                  if (isOpaqueBackingBetween(stack[k], boxA)) {
+                    sawOpaqueBacking = true;
+                    break;
+                  }
+                }
+                if (!sawOpaqueBacking && isOpaqueBackingBetween(elA, boxA)) sawOpaqueBacking = true;
+              }
+            }
+          }
+        }
+        if (sawBInFront) return 'obs_in_front';
+        if (sawOpaqueBacking) return 'backed_by_opaque_container';
+        if (sawAInFront) return 'text_in_front';
+        return null;
+      };
+
+      for (let ti = 0; ti < texts.length; ti++) {
+        for (let si = 0; si < shapes.length; si++) {
+          if (!boxesOverlap2d(texts[ti].box, shapes[si].box)) continue;
+          const rel = resolvePairStack(textEls[ti], texts[ti].box, shapeEls[si], shapes[si].box, true);
+          if (rel) stackRelations.textShape[`${ti}:${si}`] = rel;
+        }
+        for (let li = 0; li < lines.length; li++) {
+          if (lines[li].isBackgroundGrid || !boxesOverlap2d(texts[ti].box, lines[li].box)) continue;
+          const linePts = sampleLineStrokePoints(texts[ti].box, lines[li]);
+          const rel = resolvePairStack(textEls[ti], texts[ti].box, lineEls[li], lines[li].box, true, linePts);
+          if (rel) stackRelations.textLine[`${ti}:${li}`] = rel;
+        }
+      }
+      for (let hi = 0; hi < hudPanels.length; hi++) {
+        for (let li = 0; li < lines.length; li++) {
+          if (lines[li].isBackgroundGrid || !boxesOverlap2d(hudPanels[hi].box, lines[li].box)) continue;
+          // Embedded mini-chart SVG inside an HTML HUD card must NEVER self-flag as HUD occluding curve!
+          if (hudEls[hi].contains(lineEls[li]) || lineEls[li].contains(hudEls[hi])) {
+            stackRelations.hudLine[`${hi}:${li}`] = 'descendant_self';
+            continue;
+          }
+          const linePts = sampleLineStrokePoints(hudPanels[hi].box, lines[li]);
+          const rel = resolvePairStack(hudEls[hi], hudPanels[hi].box, lineEls[li], lines[li].box, false, linePts);
+          if (rel === 'obs_in_front') stackRelations.hudLine[`${hi}:${li}`] = 'line_in_front';
+          else if (rel === 'text_in_front') stackRelations.hudLine[`${hi}:${li}`] = 'hud_in_front';
+        }
+      }
+    } finally {
+      peStyle.remove();
     }
 
     // Build unified engine-agnostic subjects[] from Three.js hook or Canvas/GLSL IR hook
@@ -772,6 +1040,7 @@ async function extractBrowserGeometryFrame(page, frame, fps, width, height) {
       three,
       subjects,
       hudPanels,
+      stackRelations,
       canvasIrReported,
       canvasCount,
     };
@@ -788,7 +1057,7 @@ export function aggregateGeometryTimeline(ordered, options = {}) {
   for (const r of ordered) {
     for (const b of r.bones || []) {
       if (!boneHistory.has(b.id)) boneHistory.set(b.id, []);
-      boneHistory.get(b.id).push({ frame: r.frame, timeSec: r.timeSec, len: b.lengthPx });
+      boneHistory.get(b.id).push({ frame: r.frame, timeSec: r.timeSec, len: b.lengthPx, p0: b.p0 || null, p1: b.p1 || null });
     }
   }
   const boneDefects = [];
@@ -807,6 +1076,14 @@ export function aggregateGeometryTimeline(ordered, options = {}) {
       }
     }
     if (worstRatio > (options.maxBoneStretchRatio ?? 0.35)) {
+      let boxA = null;
+      if (Array.isArray(worstSample.p0) && Array.isArray(worstSample.p1)) {
+        const bx0 = Math.min(worstSample.p0[0], worstSample.p1[0]);
+        const by0 = Math.min(worstSample.p0[1], worstSample.p1[1]);
+        const bx1 = Math.max(worstSample.p0[0], worstSample.p1[0]);
+        const by1 = Math.max(worstSample.p0[1], worstSample.p1[1]);
+        boxA = [bx0, by0, Math.max(16, bx1 - bx0), Math.max(16, by1 - by0)];
+      }
       boneDefects.push({
         code: 'STL_BONE_STRETCH',
         severity: worstRatio > 0.6 ? 'critical' : 'major',
@@ -816,6 +1093,7 @@ export function aggregateGeometryTimeline(ordered, options = {}) {
         nominalLengthPx: Number(refLen.toFixed(1)),
         worstLengthPx: Number(worstSample.len.toFixed(1)),
         stretchRatio: Number(worstRatio.toFixed(3)),
+        boxA,
         message: `Bone "${boneId}" deformed by ${(worstRatio * 100).toFixed(0)}% (nominal=${refLen.toFixed(1)}px, worst=${worstSample.len.toFixed(1)}px) at f${worstSample.frame} (${worstSample.timeSec}s).`,
       });
     }
@@ -858,6 +1136,8 @@ export function aggregateGeometryTimeline(ordered, options = {}) {
           minMarginPx: worst.marginPx ?? null,
           entityA: worst.entityA,
           entityB: worst.entityB,
+          boxA: worst.boxA ?? null,
+          boxB: worst.boxB ?? null,
           message: `${worst.message} [persists f${seg[0].frame}..f${seg[seg.length - 1].frame}]`,
         });
       }
@@ -932,6 +1212,9 @@ export async function scanProjectGeometryStl(projectDir, options = {}) {
     hookThree: options.hookThree ?? true,
     diagEnabled: true,
   });
+
+  // Merge pre-goto console errors captured inside openV4Session (catches Frame-0 WebGL shader compile errors!)
+  const consoleErrors = Array.isArray(session.consoleErrors) ? session.consoleErrors : [];
 
   try {
     const { totalFrames, fps, width, height, page, seekFrame } = session;
@@ -1010,6 +1293,7 @@ export async function scanProjectGeometryStl(projectDir, options = {}) {
       totalFrames,
       framesEvaluated: evaluatedFrames.size,
       pageErrors: session.pageErrors,
+      consoleErrors,
       telemetry,
       textSamples,
       defects: agg.defects,

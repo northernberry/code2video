@@ -84,6 +84,8 @@ export function evaluateTextContrastOnFrame({
   frame = 0,
   timeSec = 0,
   minSteadyOpacity = 0.9,
+  briefText = '',
+  minRenderedHeightPx = 12,
   majorThresholdNormal = 2.6,
   majorThresholdLarge = 2.2,
   minorThresholdNormal = 3.5,
@@ -91,6 +93,7 @@ export function evaluateTextContrastOnFrame({
 }) {
   const sx = coordWidth && coordWidth > 0 ? width / coordWidth : 1;
   const sy = coordHeight && coordHeight > 0 ? height / coordHeight : 1;
+  const briefLower = String(briefText || '').toLowerCase();
   const findings = [];
   let minContrast = Infinity;
 
@@ -108,6 +111,11 @@ export function evaluateTextContrastOnFrame({
     const bw = x1 - x0 + 1;
     const bh = y1 - y0 + 1;
     if (bw < 6 || bh < 6) continue;
+
+    // v5.3: filter tiny decorative chrome/micro-glyphs strictly by TRUE rendered screen pixel height (`bh`),
+    // NOT unscaled SVG CSS fontSize (which breaks when viewBox scales down!), unless explicitly in brief.
+    const explicitlyInBrief = briefLower.length > 0 && rawText.length >= 2 && briefLower.includes(rawText.toLowerCase());
+    if (!explicitlyInBrief && (rawText.length < 2 || bh <= minRenderedHeightPx)) continue;
 
     // For wide subtitle/label boxes, split horizontally into 2..4 localized sub-windows so a dark corner
     // on one end cannot mask glare-swallowed text on the other end.
@@ -128,7 +136,7 @@ export function evaluateTextContrastOnFrame({
     const effectiveContrast = worstSlice.strokeVsBg;
     if (effectiveContrast < minContrast) minContrast = effectiveContrast;
 
-    const isLarge = (Number(t.fontSizePx || 0) >= 24) || (t.box[3] >= 28);
+    const isLarge = bh >= 28;
     const majTh = isLarge ? majorThresholdLarge : majorThresholdNormal;
     const minTh = isLarge ? minorThresholdLarge : minorThresholdNormal;
 
@@ -163,7 +171,7 @@ export function evaluateTextContrastOnFrame({
 /**
  * Scan rendered MP4 frames at sampled steady-state geometry text timestamps to verify pixel-level text legibility.
  */
-export function scanVideoTextContrast({ mp4Path, geometry, maxSampledFrames = 12, options = {} }) {
+export function scanVideoTextContrast({ mp4Path, geometry, briefText = '', maxSampledFrames = 12, options = {} }) {
   const samples = geometry?.textSamples || [];
   if (!mp4Path || !samples.length) {
     return {
@@ -195,13 +203,18 @@ export function scanVideoTextContrast({ mp4Path, geometry, maxSampledFrames = 12
         coordHeight: geometry.height,
         frame: s.frame,
         timeSec: s.timeSec,
+        briefText,
         ...options,
       });
       if (res.minContrastRatio !== null && res.minContrastRatio < worstContrast) {
         worstContrast = res.minContrastRatio;
       }
       for (const f of res.findings) {
-        const key = f.text;
+        // Normalize changing numeric timestamps/counters + spatial bucket so one dynamic readout isn't counted 11x
+        const normText = String(f.text || '').replace(/[+-]?\d+(?:\.\d+)?/g, '#');
+        const bx = Array.isArray(f.box) ? Math.round(f.box[0] / 48) : 0;
+        const by = Array.isArray(f.box) ? Math.round(f.box[1] / 48) : 0;
+        const key = `${normText}@${bx}_${by}`;
         const prev = byTextKey.get(key);
         if (!prev || f.contrastRatio < prev.contrastRatio) {
           byTextKey.set(key, f);

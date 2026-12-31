@@ -238,17 +238,119 @@ export function loadStemsFromManifest(manifestPathOrObj, baseDirOverride = null)
     mixClipOntoBuffer(nL, nR, pcm, startSample, Math.pow(10, gainDb / 20));
   }
 
+  const masterMixPath = manifest.masterMixPath ? resolve(baseDir, manifest.masterMixPath) : null;
+  const voiceStemPath = manifest.voiceStemPath ? resolve(baseDir, manifest.voiceStemPath) : null;
+
   return {
     sampleRate,
     durationSec: totalSamples / sampleRate,
     voice: { left: vL, right: vR, sampleRate },
     nonVoice: { left: nL, right: nR, sampleRate },
     narrations,
+    voiceStemPath: voiceStemPath && existsSync(voiceStemPath) ? voiceStemPath : null,
+    masterMixPath: masterMixPath && existsSync(masterMixPath) ? masterMixPath : null,
+  };
+}
+
+/**
+ * AC-aware severe digital clipping detector (Tier-0 true invariant):
+ *   - AC waveforms (f > 50 Hz) cross zero every half-cycle (2.27ms @ 220 Hz), so severe clipping
+ *     manifests as repeated short flat-top plateaus (>= minPlateauSamples consecutive samples >= threshold),
+ *     NOT a single 10ms DC hold.
+ *   - Triggers `detected = true` ONLY on:
+ *       (a) >= minPlateausInWindow (default 8) distinct flat-top plateaus within any 50ms window, OR
+ *       (b) >= 1 continuous DC flat-top run >= 10ms (dcRunSamples = round(sampleRate * 0.01)).
+ */
+export function detectSustainedClipping(left, right, sampleRate = 48000, options = {}) {
+  const threshold = options.threshold ?? 0.998;
+  const minPlateauSamples = options.minPlateauSamples ?? 6;
+  const minPlateausInWindow = options.minPlateausInWindow ?? 8;
+  const windowSamples = Math.max(1, Math.round(sampleRate * (options.windowSec ?? 0.05)));
+  const dcRunSamples = Math.max(minPlateauSamples, Math.round(sampleRate * (options.dcHoldSec ?? 0.01)));
+  const n = Math.min(left.length, right.length);
+
+  let peakLin = 0;
+  let clippedSamples = 0;
+  const plateaus = []; // { start, len }
+  let dcRuns = 0;
+  let dcWorstSec = null;
+
+  let runLen = 0;
+  let runStart = 0;
+  const flushRun = () => {
+    if (runLen >= minPlateauSamples) {
+      plateaus.push({ start: runStart, len: runLen });
+    }
+    if (runLen >= dcRunSamples) {
+      dcRuns++;
+      if (dcWorstSec === null) dcWorstSec = Number((runStart / sampleRate).toFixed(3));
+    }
+    runLen = 0;
+  };
+
+  for (let i = 0; i < n; i++) {
+    const p = Math.max(Math.abs(left[i]), Math.abs(right[i]));
+    if (p > peakLin) peakLin = p;
+    if (p >= 0.999) clippedSamples++;
+    if (p >= threshold) {
+      if (runLen === 0) runStart = i;
+      runLen++;
+    } else if (runLen > 0) {
+      flushRun();
+    }
+  }
+  if (runLen > 0) flushRun();
+
+  // Sliding 50ms window count of BOTH plateau count (>=8 for mid/high AC) AND total flat-top samples
+  // (>=35% of window = 17.5ms to close the 45-75 Hz low-bass square-wave dead zone!)
+  const minPlateauSamplesInWindow = Math.round(windowSamples * (options.windowClipDutyRatio ?? 0.35));
+  let maxPlateausIn50ms = 0;
+  let maxPlateauSamplesIn50ms = 0;
+  let worstWindowSec = null;
+  let leftIdx = 0;
+  let curSamples = 0;
+  for (let r = 0; r < plateaus.length; r++) {
+    curSamples += plateaus[r].len;
+    while (plateaus[r].start - plateaus[leftIdx].start > windowSamples) {
+      curSamples -= plateaus[leftIdx].len;
+      leftIdx++;
+    }
+    const count = r - leftIdx + 1;
+    if (count > maxPlateausIn50ms) {
+      maxPlateausIn50ms = count;
+      if (count >= minPlateausInWindow && worstWindowSec === null) {
+        worstWindowSec = Number((plateaus[leftIdx].start / sampleRate).toFixed(3));
+      }
+    }
+    if (curSamples > maxPlateauSamplesIn50ms) {
+      maxPlateauSamplesIn50ms = curSamples;
+      if (curSamples >= minPlateauSamplesInWindow && worstWindowSec === null) {
+        worstWindowSec = Number((plateaus[leftIdx].start / sampleRate).toFixed(3));
+      }
+    }
+  }
+
+  const detected =
+    maxPlateausIn50ms >= minPlateausInWindow ||
+    maxPlateauSamplesIn50ms >= minPlateauSamplesInWindow ||
+    dcRuns > 0;
+  return {
+    detected,
+    peakLin,
+    peakDbfs: Number((peakLin > 1e-9 ? 20 * Math.log10(peakLin) : -120).toFixed(2)),
+    clippedSamples,
+    totalPlateaus: plateaus.length,
+    maxPlateausIn50ms,
+    maxPlateauSamplesIn50ms,
+    dcRuns,
+    worstTimeSec: dcWorstSec ?? worstWindowSec,
   };
 }
 
 /**
  * Exact Stem-Based Broadcast Speech-Band Masking Audit (300-3400 Hz STFT SNR over active speech windows).
+ * v5.3: distinguishes sustained syllable-scale masking (>= 250ms cumulative masked hops with <= 35ms gap)
+ * from brief <100ms percussive transients (e.g. Newton's Cradle clicks), eliminating psychoacoustic false positives.
  */
 export function analyzeAudioStems(stems, options = {}) {
   const { sampleRate, voice, nonVoice, narrations = [] } = stems;
@@ -264,15 +366,13 @@ export function analyzeAudioStems(stems, options = {}) {
 
   const mixL = new Float32Array(n);
   const mixR = new Float32Array(n);
-  let peakLin = 0;
-  let clippedSamples = 0;
   for (let i = 0; i < n; i++) {
     mixL[i] = vPadL[i] + nvPadL[i];
     mixR[i] = vPadR[i] + nvPadR[i];
-    const p = Math.max(Math.abs(mixL[i]), Math.abs(mixR[i]));
-    if (p > peakLin) peakLin = p;
-    if (p >= 0.999) clippedSamples++;
   }
+  const severeClipping = detectSustainedClipping(mixL, mixR, sampleRate, { threshold: 0.998 });
+  const peakLin = severeClipping.peakLin;
+  const clippedSamples = severeClipping.clippedSamples;
 
   const rawLufs = measureLoudnessLufs(mixL, mixR, sampleRate);
   const integratedLufs = typeof rawLufs === 'number' ? rawLufs : Number(rawLufs?.integratedLufs ?? -120);
@@ -281,14 +381,18 @@ export function analyzeAudioStems(stems, options = {}) {
   const vStft = computeStftBandSeries(vMono, sampleRate);
   const nvStft = computeStftBandSeries(nvMono, sampleRate);
   const stftLen = Math.min(vStft.frames.length, nvStft.frames.length);
+  const hopSec = vStft.hopSize / sampleRate;
 
   const majorSnrDb = options.majorSnrThresholdDb ?? 6.0;
   const minorSnrDb = options.minorSnrThresholdDb ?? 10.0;
   const vadDbfs = options.vadDbfs ?? -36;
-  const windowFrames = 5; // ~53 ms smoothing window (5 hops @ 10.7ms) for true transient speech masking
+  const minSustainedMaskingSec = options.minSustainedMaskingSec ?? 0.25;
+  const maxBridgeGapSec = options.maxBridgeGapSec ?? 0.035; // <= 3 STFT hops (~32ms), prevents bridging separate clicks!
+  const windowFrames = 5; // ~53 ms smoothing window
 
   const defects = [];
-  const maskedFrames = [];
+  const majorMaskedFrames = [];
+  const minorMaskedFrames = [];
   let activeSpeechWindows = 0;
   let minSpeechSnrDb = Infinity;
   let worstTimeSec = 0;
@@ -323,17 +427,21 @@ export function analyzeAudioStems(stems, options = {}) {
     const snrFullDb = Math.min(60, 10 * Math.log10((vTotal + 1e-12) / (nvTotal + 1e-12)));
     const tSec = vStft.frames[i + Math.floor(windowFrames / 2)].timeSec;
 
-    // Always track worst speech-band SNR telemetry across ALL active speech windows (never returns null on well-ducked audio!)
     if (snrSpeechDb < minSpeechSnrDb) {
       minSpeechSnrDb = snrSpeechDb;
       worstTimeSec = tSec;
     }
 
-    // Only suppress defect emission if non-voice stem is completely below audible floor (-42 dBFS)
     if (winNvRmsDb < -42) continue;
 
-    if (snrSpeechDb < minorSnrDb) {
-      maskedFrames.push({
+    if (snrSpeechDb < majorSnrDb) {
+      majorMaskedFrames.push({
+        timeSec: tSec,
+        snrSpeechDb: Number(snrSpeechDb.toFixed(2)),
+        snrFullDb: Number(snrFullDb.toFixed(2)),
+      });
+    } else if (snrSpeechDb < minorSnrDb) {
+      minorMaskedFrames.push({
         timeSec: tSec,
         snrSpeechDb: Number(snrSpeechDb.toFixed(2)),
         snrFullDb: Number(snrFullDb.toFixed(2)),
@@ -341,35 +449,45 @@ export function analyzeAudioStems(stems, options = {}) {
     }
   }
 
-  // Group contiguous masked frames into discrete defect events (merge within 0.35s)
+  // Group tightly contiguous major-masked hops (bridge gap <= 35ms) and require cumulative duration >= 250ms
+  const sustainedMaskedEvents = [];
+  const transientMaskedEvents = [];
+  const fps = options.fps || 30;
   let group = [];
   const flushGroup = () => {
     if (!group.length) return;
     const worst = group.reduce((a, b) => (b.snrSpeechDb < a.snrSpeechDb ? b : a));
     const startSec = Number(group[0].timeSec.toFixed(2));
     const endSec = Number(group[group.length - 1].timeSec.toFixed(2));
-    const sev = worst.snrSpeechDb < majorSnrDb ? 'major' : 'minor';
-    const fps = options.fps || 30;
+    const maskedDurationSec = Number((group.length * hopSec).toFixed(3));
     const hitNar = narrations.find((nar) => {
       const s = typeof nar.startSec === 'number' ? nar.startSec : (nar.startFrame || 0) / fps;
       const e = typeof nar.endSec === 'number' ? nar.endSec : (nar.endFrame || 0) / fps;
       return worst.timeSec >= s - 0.1 && worst.timeSec <= e + 0.1;
     });
-    defects.push({
+    const ev = {
       code: 'AUDIO_SPEECH_MASKING',
-      severity: sev,
+      severity: 'major',
       timeSec: Number(worst.timeSec.toFixed(2)),
       timeRange: [startSec, endSec],
+      maskedDurationSec,
       minSnrDb: worst.snrSpeechDb,
       narrationId: hitNar?.id || null,
       narrationText: hitNar?.text || null,
-      message: `Non-voice SFX/BGM masks active speech at ${worst.timeSec.toFixed(2)}s (300-3400 Hz SNR=${worst.snrSpeechDb.toFixed(1)} dB, threshold >= ${minorSnrDb} dB${hitNar ? `; during "${hitNar.id}"` : ''}).`,
-    });
+      message: `Sustained non-voice SFX/BGM masks active speech for ${(maskedDurationSec * 1000).toFixed(0)}ms at [${startSec}s-${endSec}s] (300-3400 Hz min SNR=${worst.snrSpeechDb.toFixed(1)} dB < ${majorSnrDb} dB${hitNar ? `; during "${hitNar.id}"` : ''}).`,
+    };
+    if (maskedDurationSec >= minSustainedMaskingSec) {
+      sustainedMaskedEvents.push(ev);
+      defects.push(ev);
+    } else {
+      transientMaskedEvents.push({ ...ev, severity: 'info' });
+    }
     group = [];
   };
 
-  for (const mf of maskedFrames) {
-    if (group.length && mf.timeSec - group[group.length - 1].timeSec > 0.35) {
+  const effBridgeGapSec = Math.max(hopSec * 1.5, maxBridgeGapSec);
+  for (const mf of majorMaskedFrames) {
+    if (group.length && mf.timeSec - group[group.length - 1].timeSec > effBridgeGapSec) {
       flushGroup();
     }
     group.push(mf);
@@ -386,21 +504,24 @@ export function analyzeAudioStems(stems, options = {}) {
     });
   }
 
-  if (clippedSamples > 50) {
+  if (severeClipping.detected) {
     defects.push({
       code: 'AUDIO_CLIPPING',
       severity: 'major',
-      timeSec: 0,
+      timeSec: severeClipping.worstTimeSec ?? 0,
       clippedSamples,
-      message: `Digital audio clipping detected (${clippedSamples} samples >= 0 dBFS).`,
+      maxPlateausIn50ms: severeClipping.maxPlateausIn50ms,
+      dcRuns: severeClipping.dcRuns,
+      message: `Sustained digital audio clipping detected (${severeClipping.maxPlateausIn50ms} flat-top plateaus in 50ms, ${severeClipping.dcRuns} DC runs >=10ms, ${clippedSamples} samples >= 0 dBFS).`,
     });
   }
 
-  // Optional ASR readback check wired directly into Tier-1 defects when transcript or asrCmd provided
+  // Optional ASR readback check (uses masterMixPath or voiceStemPath when available)
   let asr = { status: 'deferred_to_v2_audio', passed: null };
   const expectedScript = options.expectedScript || narrations.map((nar) => nar.text || '').join(' ').trim();
+  const asrAudioPath = options.voiceAudioPath || stems.masterMixPath || stems.voiceStemPath || '';
   if (expectedScript && (typeof options.asrTranscript === 'string' || options.asrCmd)) {
-    asr = runOptionalAsrHook(options.voiceAudioPath || '', expectedScript, {
+    asr = runOptionalAsrHook(asrAudioPath, expectedScript, {
       asrCmd: options.asrCmd || null,
       precomputedTranscript: options.asrTranscript ?? null,
       maxWer: options.maxWer ?? 0.12,
@@ -422,10 +543,14 @@ export function analyzeAudioStems(stems, options = {}) {
     durationSec: Number((n / sampleRate).toFixed(3)),
     activeSpeechWindows,
     integratedLufs: Number(integratedLufs.toFixed(2)),
-    peakDbfs: Number((peakLin > 1e-9 ? 20 * Math.log10(peakLin) : -120).toFixed(2)),
+    peakDbfs: severeClipping.peakDbfs,
     clippedSamples,
+    severeClipping,
     worstSpeechBandSnrDb: Number.isFinite(minSpeechSnrDb) ? Number(minSpeechSnrDb.toFixed(2)) : null,
     worstSnrTimeSec: Number.isFinite(minSpeechSnrDb) ? Number(worstTimeSec.toFixed(2)) : null,
+    sustainedMaskedEvents,
+    transientMaskedEvents,
+    minorMaskedFrameCount: minorMaskedFrames.length,
     defects,
     asr,
   };
@@ -439,13 +564,10 @@ export function analyzeAudioMixFallback(mp4OrPcm, options = {}) {
   const pcm = typeof mp4OrPcm === 'string' ? decodeAudioPcm(mp4OrPcm) : mp4OrPcm;
   const { left, right, sampleRate } = pcm;
   const n = left.length;
-  let peakLin = 0;
-  let clippedSamples = 0;
-  for (let i = 0; i < n; i++) {
-    const p = Math.max(Math.abs(left[i]), Math.abs(right[i]));
-    if (p > peakLin) peakLin = p;
-    if (p >= 0.999) clippedSamples++;
-  }
+  // Slightly relaxed threshold (0.995) for lossy AAC-decoded fallback mixes to account for Gibbs ringing
+  const severeClipping = detectSustainedClipping(left, right, sampleRate, { threshold: options.clipThreshold ?? 0.995 });
+  const peakLin = severeClipping.peakLin;
+  const clippedSamples = severeClipping.clippedSamples;
   const rawLufs = measureLoudnessLufs(left, right, sampleRate);
   const integratedLufs = typeof rawLufs === 'number' ? rawLufs : Number(rawLufs?.integratedLufs ?? -120);
   const mono = monoFromStereo(left, right);
@@ -501,13 +623,15 @@ export function analyzeAudioMixFallback(mp4OrPcm, options = {}) {
       message: `High-frequency (>4 kHz) energy ratio is elevated (${(meanHighRatio * 100).toFixed(1)}%), indicating potentially sharp/harsh percussion or noise transients.`,
     });
   }
-  if (clippedSamples > 50) {
+  if (severeClipping.detected) {
     defects.push({
       code: 'AUDIO_CLIPPING',
       severity: 'major',
-      timeSec: 0,
+      timeSec: severeClipping.worstTimeSec ?? 0,
       clippedSamples,
-      message: `Digital audio clipping detected (${clippedSamples} samples >= 0 dBFS).`,
+      maxPlateausIn50ms: severeClipping.maxPlateausIn50ms,
+      dcRuns: severeClipping.dcRuns,
+      message: `Sustained digital audio clipping detected (${severeClipping.maxPlateausIn50ms} flat-top plateaus in 50ms, ${severeClipping.dcRuns} DC runs >=10ms).`,
     });
   }
   if (integratedLufs < -28 || integratedLufs > -10) {
@@ -524,8 +648,9 @@ export function analyzeAudioMixFallback(mp4OrPcm, options = {}) {
     mode: 'mix_fallback_stft',
     durationSec: Number((n / sampleRate).toFixed(3)),
     integratedLufs: Number(integratedLufs.toFixed(2)),
-    peakDbfs: Number((peakLin > 1e-9 ? 20 * Math.log10(peakLin) : -120).toFixed(2)),
+    peakDbfs: severeClipping.peakDbfs,
     clippedSamples,
+    severeClipping,
     meanHighFreqRatio: Number(meanHighRatio.toFixed(3)),
     transientImpulses,
     defects,

@@ -69,7 +69,22 @@ export function proveMultiTurnLocality({
         timeSec: Number(sec.nextStartSec || 0),
         message: `Untouched section "${sec.id}" is empty or out of bounds (prev=${prevDurF}f, next=${nextDurF}f).`,
       });
-      sectionResults.push({ id: sec.id, prevDurFrames: prevDurF, nextDurFrames: nextDurF, passed: false });
+      sectionResults.push({
+        id: sec.id,
+        prevStartSec: Number(sec.prevStartSec ?? 0),
+        prevEndSec: Number(sec.prevEndSec ?? 0),
+        nextStartSec: Number(sec.nextStartSec ?? 0),
+        nextEndSec: Number(sec.nextEndSec ?? 0),
+        prevDurFrames: prevDurF,
+        nextDurFrames: nextDurF,
+        durationDeltaFrames: Math.abs(nextDurF - prevDurF),
+        meanMad: 1,
+        maxMad: 1,
+        worstLocalFrame: 0,
+        worstPrevTimeSec: Number(sec.prevStartSec ?? 0),
+        worstNextTimeSec: Number(sec.nextStartSec ?? 0),
+        passed: false,
+      });
       continue;
     }
 
@@ -96,14 +111,23 @@ export function proveMultiTurnLocality({
     const meanMad = cmpFrames > 0 ? sumMad / cmpFrames : 0;
     const passed = durDeltaF <= maxDurationDeltaFrames && maxFrameMad <= maxMad;
 
+    const worstPrevTimeSec = Number((Number(sec.prevStartSec || 0) + worstOffsetF / Math.max(1, fps)).toFixed(3));
+    const worstNextTimeSec = Number((Number(sec.nextStartSec || 0) + worstOffsetF / Math.max(1, next.fps)).toFixed(3));
+
     sectionResults.push({
       id: sec.id,
+      prevStartSec: Number(Number(sec.prevStartSec || 0).toFixed(3)),
+      prevEndSec: Number(Number(sec.prevEndSec || 0).toFixed(3)),
+      nextStartSec: Number(Number(sec.nextStartSec || 0).toFixed(3)),
+      nextEndSec: Number(Number(sec.nextEndSec || 0).toFixed(3)),
       prevDurFrames: prevDurF,
       nextDurFrames: nextDurF,
       durationDeltaFrames: durDeltaF,
       meanMad: Number(meanMad.toFixed(6)),
       maxMad: Number(maxFrameMad.toFixed(6)),
       worstLocalFrame: worstOffsetF,
+      worstPrevTimeSec,
+      worstNextTimeSec,
       passed,
     });
 

@@ -107,7 +107,7 @@ export function buildContactSheetPng(pngPaths, { cols = 2, thumbWidth = 640, gap
  * Tool 1: Extract a native full-resolution frame at `timeSec`, with optional normalized [x0,y0,x1,y1],
  * pixel endpoint [x0,y0,x1,y1], or pixel {x,y,w,h} crop and uniform aspect-preserving upscale (default 2x).
  */
-export function inspectFrame({ mp4Path, timeSec, cropBox = null, zoom = 2, outPath }) {
+export function inspectFrame({ mp4Path, timeSec, cropBox = null, zoom = 2, outPath, maxOutWidth = 1920, maxOutHeight = 1080 }) {
   const absOut = resolve(outPath);
   mkdirSync(dirname(absOut), { recursive: true });
   const meta = probeVideo(mp4Path);
@@ -169,8 +169,8 @@ export function inspectFrame({ mp4Path, timeSec, cropBox = null, zoom = 2, outPa
     }
 
     const reqScale = Math.max(1, Math.min(4, Number.isFinite(Number(zoom)) ? Number(zoom) : 2));
-    // Uniform aspect-preserving scale capped to 1920x1080 so wide subtitle strips never stretch vertically
-    const effScale = Math.max(0.1, Math.min(reqScale, 1920 / w, 1080 / h));
+    // Uniform aspect-preserving scale capped to maxOutWidth x maxOutHeight so wide strips never stretch
+    const effScale = Math.max(0.1, Math.min(reqScale, maxOutWidth / w, maxOutHeight / h));
     const outWidth = Math.max(2, Math.round(w * effScale));
     const outHeight = Math.max(2, Math.round(h * effScale));
     const zoomed = cropAndResizeRgba(img, { x, y, w, h, outWidth, outHeight });
@@ -202,6 +202,7 @@ export function inspectBurst({
   fps = 6,
   maxDurationSec = 2.5,
   width = 960,
+  stripThumbWidth = 420,
   outDir,
 }) {
   const absOut = resolve(outDir);
@@ -231,7 +232,7 @@ export function inspectBurst({
   }
 
   const stripPath = join(absOut, `burst_strip_${s.toFixed(2)}_${e.toFixed(2)}.png`);
-  const strip = buildContactSheetPng(framePaths, { cols: Math.min(3, frameCount), thumbWidth: 480, outPath: stripPath });
+  const strip = buildContactSheetPng(framePaths, { cols: Math.min(3, frameCount), thumbWidth: stripThumbWidth, outPath: stripPath });
 
   return {
     tool: 'inspect_burst',
@@ -243,6 +244,107 @@ export function inspectBurst({
     framePaths,
     timestamps,
   };
+}
+
+/**
+ * Clamp any PNG on disk to <= maxWidth x maxHeight (preserving aspect ratio) so every witness image
+ * stays strictly Iso-Token with standard 1280x720 uniform frames.
+ */
+export function normalizePngMaxBounds(pngPath, { maxWidth = 1280, maxHeight = 720, outPath = pngPath } = {}) {
+  const img = decodePngRgba(readFileSync(pngPath));
+  if (img.width <= maxWidth && img.height <= maxHeight && resolve(outPath) === resolve(pngPath)) {
+    return { outPath: resolve(outPath), width: img.width, height: img.height, resized: false };
+  }
+  const scale = Math.min(1, maxWidth / Math.max(1, img.width), maxHeight / Math.max(1, img.height));
+  const outWidth = Math.max(2, Math.round(img.width * scale));
+  const outHeight = Math.max(2, Math.round(img.height * scale));
+  const resized = cropAndResizeRgba(img, { x: 0, y: 0, w: img.width, h: img.height, outWidth, outHeight });
+  mkdirSync(dirname(resolve(outPath)), { recursive: true });
+  writeFileSync(resolve(outPath), encodePngRgba(resized.width, resized.height, resized.rgba));
+  return { outPath: resolve(outPath), width: resized.width, height: resized.height, resized: true };
+}
+
+/**
+ * Pure-JS Turn-1 vs Turn-2 side-by-side + 4x amplified pixel-diff heatmap witness PNG (strictly <= 1280x720).
+ */
+export function renderTurnDiffHeatmapPng({
+  prevMp4Path,
+  nextMp4Path,
+  prevTimeSec,
+  nextTimeSec,
+  outPath,
+  maxWidth = 1280,
+  maxHeight = 720,
+}) {
+  const absOut = resolve(outPath);
+  mkdirSync(dirname(absOut), { recursive: true });
+  const tmpDir = mkdtempSync(join(tmpdir(), 'c2v-diff-'));
+  try {
+    const p1 = join(tmpDir, 'prev.png');
+    const p2 = join(tmpDir, 'next.png');
+    extractStillPng(prevMp4Path, p1, Math.max(0, Number(prevTimeSec || 0)));
+    extractStillPng(nextMp4Path, p2, Math.max(0, Number(nextTimeSec || 0)));
+    const i1 = decodePngRgba(readFileSync(p1));
+    const i2 = decodePngRgba(readFileSync(p2));
+
+    const gap = 6;
+    const panelW = Math.floor((maxWidth - gap * 2) / 3);
+    const aspect = i1.height / Math.max(1, i1.width);
+    const panelH = Math.min(maxHeight, Math.max(2, Math.round(panelW * aspect)));
+    const r1 = cropAndResizeRgba(i1, { x: 0, y: 0, w: i1.width, h: i1.height, outWidth: panelW, outHeight: panelH });
+    const r2 = cropAndResizeRgba(i2, { x: 0, y: 0, w: i2.width, h: i2.height, outWidth: panelW, outHeight: panelH });
+
+    const outW = panelW * 3 + gap * 2;
+    const outH = panelH;
+    const out = new Uint8Array(outW * outH * 4);
+    for (let i = 0; i < out.length; i += 4) {
+      out[i] = 18; out[i + 1] = 22; out[i + 2] = 30; out[i + 3] = 255;
+    }
+
+    const blit = (src, ox) => {
+      for (let y = 0; y < panelH; y++) {
+        for (let x = 0; x < panelW; x++) {
+          const si = (y * panelW + x) * 4;
+          const di = (y * outW + ox + x) * 4;
+          out[di] = src.rgba[si];
+          out[di + 1] = src.rgba[si + 1];
+          out[di + 2] = src.rgba[si + 2];
+          out[di + 3] = 255;
+        }
+      }
+    };
+    blit(r1, 0);
+    blit(r2, panelW + gap);
+
+    // Panel 3: 4x amplified pixel-difference heatmap
+    const oxDiff = (panelW + gap) * 2;
+    let sumMad = 0;
+    for (let y = 0; y < panelH; y++) {
+      for (let x = 0; x < panelW; x++) {
+        const si = (y * panelW + x) * 4;
+        const dr = Math.abs(r1.rgba[si] - r2.rgba[si]);
+        const dg = Math.abs(r1.rgba[si + 1] - r2.rgba[si + 1]);
+        const db = Math.abs(r1.rgba[si + 2] - r2.rgba[si + 2]);
+        const diff = (dr + dg + db) / 3;
+        sumMad += diff / 255;
+        const amp = Math.min(255, Math.round(diff * 5));
+        const di = (y * outW + oxDiff + x) * 4;
+        out[di] = amp;
+        out[di + 1] = Math.round(amp * 0.32);
+        out[di + 2] = Math.min(255, Math.round((r2.rgba[si] + r2.rgba[si + 1] + r2.rgba[si + 2]) / 12));
+        out[di + 3] = 255;
+      }
+    }
+    writeFileSync(absOut, encodePngRgba(outW, outH, out));
+    return {
+      outPath: absOut,
+      width: outW,
+      height: outH,
+      meanMad: Number((sumMad / Math.max(1, panelW * panelH)).toFixed(5)),
+    };
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 /**

@@ -246,6 +246,8 @@ export async function openV4Session(projectDir, options = {}) {
   });
 
   const pageErrors = [];
+  const consoleErrors = [];
+  const runtimeConsoleErrRe = /(THREE\.WebGLProgram|Shader Error|GL_INVALID_|Minified React error|Uncaught|webglcontextlost|Error creating WebGL context)/i;
   const externalNetworkBlocked = [];
   let closed = false;
 
@@ -254,6 +256,12 @@ export async function openV4Session(projectDir, options = {}) {
     const initH = Number(meta.plan?.delivery?.height || 1080);
     const page = await browser.newPage({ viewport: { width: initW, height: initH }, deviceScaleFactor: 1 });
     page.on('pageerror', err => pageErrors.push(String(err)));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        const txt = msg.text();
+        if (runtimeConsoleErrRe.test(txt)) consoleErrors.push(txt.slice(0, 300));
+      }
+    });
 
     await page.route('**/*', (route) => {
       const url = route.request().url();
@@ -947,6 +955,7 @@ export async function openV4Session(projectDir, options = {}) {
       browser,
       page,
       pageErrors,
+      consoleErrors,
       externalNetworkBlocked,
       seekFrame,
       capturePngBuffer,

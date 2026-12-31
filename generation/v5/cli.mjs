@@ -19,7 +19,16 @@ import { scanProjectGeometryStl } from './geometry-stl.mjs';
 import { scanVideoTextContrast } from './text-contrast.mjs';
 import { normalizeEngine, runEngineSpecificChecks } from './engine-adapters.mjs';
 import { proveMultiTurnLocality } from './locality-proof.mjs';
-import { buildStage2BlindPack, evaluateLexicographicGate, selectHighRiskWindows } from './v2-blind-pack.mjs';
+import {
+  buildStage2BlindPack,
+  buildV53BlindPack,
+  buildNeutralTelemetryLines,
+  evaluateLexicographicGate,
+  evaluateTier0Invariants,
+  evaluateV53Gate,
+  selectHighRiskWindows,
+  selectWitnessCandidates,
+} from './v2-blind-pack.mjs';
 import { consumePersistentBudget, inspectBurst, inspectFrame } from './v2-inspect-tool.mjs';
 import { checkImageTextLeak, closeOcrWorker, prepareDiffusionRequest, registerGeneratedAsset } from './diffusion-tool.mjs';
 
@@ -43,7 +52,7 @@ function parseArgs(argv) {
 }
 
 export async function runVerifyPipeline({
-  mp4Path,
+  mp4Path = null,
   projectDir = null,
   engine = 'auto',
   geometryIrPath = null,
@@ -68,17 +77,71 @@ export async function runVerifyPipeline({
   expectedScript = null,
   asrTranscript = null,
   asrCmd = null,
+  // v5.3 explicit contract, render diagnostics, witness pack & multi-turn locality support
+  contract = null,
+  renderDiagnostics = null,
+  prevMp4Path = null,
+  locality = null,
+  localitySpec = null,
+  useV53Mode = false,
+  totalVisualBudget = 10,
 }) {
   const options = { expectedScript, asrTranscript, asrCmd };
   const requestedEngine = normalizeEngine(engine);
   const t0 = Date.now();
-  const meta = probeVideo(mp4Path);
+
+  // Fail-fast Tier-0 crash path when MP4 is missing / unreadable (e.g. build or React crash before MP4 creation)
+  const mp4Exists = Boolean(mp4Path && existsSync(mp4Path));
+  let meta = null;
+  let probeError = null;
+  if (mp4Exists) {
+    try {
+      meta = probeVideo(mp4Path);
+    } catch (e) {
+      probeError = e?.message || String(e);
+    }
+  }
+  if (!meta) {
+    const diag = {
+      ...(renderDiagnostics || {}),
+      ok: false,
+      renderError: renderDiagnostics?.renderError || probeError || 'MP4_MISSING_OR_UNREADABLE',
+    };
+    const tier0 = evaluateTier0Invariants({ media: null, renderDiagnostics: diag }, { contract: contract || {}, renderDiagnostics: diag });
+    const v53Gate = evaluateV53Gate({ media: null, renderDiagnostics: diag }, null, { contract: contract || {}, renderDiagnostics: diag, briefText, enforceSourceAnchor });
+    const crashReport = {
+      version: useV53Mode ? 'c2v-v5.3-report-v1' : 'c2v-v5.2-stage1-v3',
+      engine: requestedEngine,
+      requestedEngine,
+      elapsedMs: Date.now() - t0,
+      media: null,
+      renderDiagnostics: diag,
+      temporal: null,
+      audio: null,
+      geometry: null,
+      textContrast: null,
+      engineChecks: null,
+      tier0,
+      v53Gate,
+      gate: useV53Mode ? v53Gate : { passed: false, blockingTier: 'TIER_0_TRUE_INVARIANT', tier1: { passed: false, critical: tier0.critical, major: tier0.major, minor: 0 }, tier2: { status: 'blocked_by_tier0', passed: false }, compilerErrors: tier0.failures, warnings: [], summary: v53Gate.summary },
+      blindPackManifest: null,
+      v53BlindPackManifest: null,
+    };
+    if (outDir) {
+      mkdirSync(resolve(outDir), { recursive: true });
+      writeFileSync(join(resolve(outDir), 'v5-stage1-report.json'), JSON.stringify(crashReport, null, 2), 'utf8');
+    }
+    return crashReport;
+  }
 
   // 1. Universal Temporal signal scan (100% of frames, engine-agnostic)
   const temporal = analyzeTemporalSignal(mp4Path, { declaredCutSecs, clipSeams });
 
   // 2. Universal Audio signal scan (Exact STFT stems if manifest provided, else mix fallback)
+  // P0-4b: When stems are provided AND MP4 has audio, ALSO verify the delivered MP4 audio stream
+  // so muted <Audio volume={0}> or double-mounted clipped MP4 mixes never sneak past Tier-0!
   let audio;
+  let mp4AudioCheck = null;
   if (stemsManifestPath && existsSync(stemsManifestPath)) {
     const stems = loadStemsFromManifest(stemsManifestPath);
     audio = analyzeAudioStems(stems, {
@@ -87,10 +150,30 @@ export async function runVerifyPipeline({
       asrTranscript: options?.asrTranscript,
       asrCmd: options?.asrCmd,
     });
+    if (meta.hasAudio) {
+      mp4AudioCheck = analyzeAudioMixFallback(mp4Path);
+    }
   } else if (meta.hasAudio) {
     audio = analyzeAudioMixFallback(mp4Path);
   } else {
     audio = { mode: 'silent', defects: [], transientImpulses: [], asr: { status: 'no_audio' } };
+  }
+
+  // 2B. Auto-run multi-turn locality proof when prevMp4Path + untouchedSections are supplied (CLI --prev-mp4 + --locality-spec / contract)
+  let resolvedLocality = locality;
+  const untouchedSections = localitySpec?.untouchedSections || contract?.untouchedSections || null;
+  if (!resolvedLocality && prevMp4Path && existsSync(prevMp4Path) && Array.isArray(untouchedSections) && untouchedSections.length > 0) {
+    resolvedLocality = proveMultiTurnLocality({
+      prevMp4Path,
+      nextMp4Path: mp4Path,
+      untouchedSections,
+      prevAssetCachePath: localitySpec?.prevAssetCachePath || null,
+      nextAssetCachePath: localitySpec?.nextAssetCachePath || null,
+      untouchedAssetIds: localitySpec?.untouchedAssetIds || [],
+      prevStemsManifestPath: localitySpec?.prevStemsManifestPath || null,
+      nextStemsManifestPath: localitySpec?.nextStemsManifestPath || stemsManifestPath || null,
+      maxMad: localitySpec?.maxMad ?? contract?.maxLocalityMad ?? 0.005,
+    });
   }
 
   // 3. Optional zero-intrusion browser STL geometry scan (when source project directory provided)
@@ -108,7 +191,7 @@ export async function runVerifyPipeline({
 
   // 3B. Deterministic text-vs-rendered-background WCAG 2.1 luminance contrast scan
   const textContrast = geometry?.textSamples?.length
-    ? scanVideoTextContrast({ mp4Path, geometry })
+    ? scanVideoTextContrast({ mp4Path, geometry, briefText })
     : { status: 'skipped_no_geometry_scan', framesChecked: 0, defects: [], summary: { defectCount: 0, majorCount: 0, minorCount: 0 } };
 
   // 4. Engine-specific adapter checks dispatched cleanly via `--engine`
@@ -134,37 +217,81 @@ export async function runVerifyPipeline({
     topK: 3,
   });
 
+  // v5.3 Silent-When-Healthy Witness Router + Neutral Invisible-Physics Telemetry
+  const witnessCandidates = selectWitnessCandidates({
+    temporal,
+    geometry,
+    textContrast,
+    engineChecks,
+    locality: resolvedLocality,
+    durationSec: meta.durationSec,
+    topK: 2,
+    allowDiffWitness: Boolean(prevMp4Path && resolvedLocality),
+  });
+  const neutralTelemetry = buildNeutralTelemetryLines({ temporal, audio, locality: resolvedLocality, maxLines: 3 });
+
   let blindPack = null;
+  let v53BlindPack = null;
   if (buildBlindPack && outDir) {
-    blindPack = buildStage2BlindPack({
-      mp4Path,
-      briefText,
-      outDir: join(resolve(outDir), 'v2_blind_pack'),
-      highRiskWindows,
-      topK: 3,
-    });
+    if (useV53Mode) {
+      v53BlindPack = buildV53BlindPack({
+        mp4Path,
+        briefText,
+        outDir: join(resolve(outDir), 'v53_blind_pack'),
+        witnesses: witnessCandidates,
+        neutralTelemetry,
+        totalVisualBudget,
+        prevMp4Path,
+      });
+    } else {
+      blindPack = buildStage2BlindPack({
+        mp4Path,
+        briefText,
+        outDir: join(resolve(outDir), 'v2_blind_pack'),
+        highRiskWindows,
+        topK: 3,
+      });
+    }
   }
 
   const stage1 = {
-    version: 'c2v-v5.2-stage1-v3',
+    version: useV53Mode ? 'c2v-v5.3-report-v1' : 'c2v-v5.2-stage1-v3',
     engine: engineChecks.detectedEngine,
     requestedEngine,
     elapsedMs: Date.now() - t0,
     media: meta,
+    renderDiagnostics,
     temporal,
     audio,
+    mp4AudioCheck,
     geometry,
     textContrast,
     engineChecks,
+    locality: resolvedLocality,
     highRiskWindows,
+    witnessCandidates,
+    neutralTelemetry,
     blindPackManifest: blindPack?.manifestPath || null,
+    v53BlindPackManifest: v53BlindPack?.manifestPath || null,
   };
 
-  const gate = evaluateLexicographicGate(stage1, stage2Audit, {
+  const tier0 = evaluateTier0Invariants(stage1, { contract: contract || {}, renderDiagnostics });
+  const v53Gate = evaluateV53Gate(stage1, stage2Audit, {
+    contract: contract || {},
+    renderDiagnostics,
     briefText,
     enforceSourceAnchor,
   });
-  const report = { ...stage1, gate };
+  const legacyGate = evaluateLexicographicGate(stage1, stage2Audit, {
+    briefText,
+    enforceSourceAnchor,
+  });
+  const report = {
+    ...stage1,
+    tier0,
+    v53Gate,
+    gate: useV53Mode ? v53Gate : legacyGate,
+  };
 
   if (outDir) {
     mkdirSync(resolve(outDir), { recursive: true });
@@ -202,8 +329,15 @@ async function main() {
   };
 
   if (cmd === 'verify-video' || cmd === 'verify-project') {
-    const mp4Path = requireFlag('mp4');
-    if (!existsSync(mp4Path)) throw new Error(`--mp4 file does not exist: ${mp4Path}`);
+    const mp4Path = flags.mp4 && flags.mp4 !== true ? resolve(flags.mp4) : null;
+    const renderDiagPath = optionalExistingFile('render-diag');
+    const renderDiagnostics = renderDiagPath ? JSON.parse(readFileSync(renderDiagPath, 'utf8')) : null;
+    const contractPath = optionalExistingFile('contract');
+    const contract = contractPath ? JSON.parse(readFileSync(contractPath, 'utf8')) : null;
+    const useV53Mode = Boolean(flags.v53 || contract || renderDiagnostics);
+    if (!useV53Mode && (!mp4Path || !existsSync(mp4Path))) {
+      throw new Error(`--mp4 file does not exist: ${mp4Path || '(missing)'}`);
+    }
     const projectDir = cmd === 'verify-project' ? requireFlag('project') : null;
     if (projectDir && !existsSync(projectDir)) throw new Error(`--project directory does not exist: ${projectDir}`);
     const stemsManifestPath = optionalExistingFile('stems');
@@ -222,6 +356,9 @@ async function main() {
     const geometryIrPath = optionalExistingFile('geometry-ir');
     const lookdevReportPath = optionalExistingFile('lookdev-report');
     const diffusionCachePath = optionalExistingFile('diffusion-cache');
+    const prevMp4Path = optionalExistingFile('prev-mp4');
+    const localitySpecPath = optionalExistingFile('locality-spec');
+    const localitySpec = localitySpecPath ? JSON.parse(readFileSync(localitySpecPath, 'utf8')) : null;
 
     let stage2Audit = null;
     const v2Path = optionalExistingFile('v2-audit');
@@ -251,23 +388,33 @@ async function main() {
       stage2Audit,
       expectedScript,
       asrTranscript,
+      contract,
+      renderDiagnostics,
+      prevMp4Path,
+      localitySpec,
+      useV53Mode,
       buildBlindPack: flags['no-pack'] ? false : Boolean(outDir),
     });
 
     console.log(JSON.stringify({
       elapsedMs: report.elapsedMs,
       engine: report.engine,
+      tier0: report.tier0,
       gate: report.gate,
-      temporalDefects: report.temporal.defects,
-      audioDefects: report.audio.defects,
+      temporalDefects: report.temporal?.defects || [],
+      audioDefects: report.audio?.defects || [],
       geometryDefects: report.geometry?.defects || [],
       textContrastDefects: report.textContrast?.defects || [],
       engineDefects: report.engineChecks?.defects || [],
-      highRiskWindows: report.highRiskWindows,
-      blindPackManifest: report.blindPackManifest,
+      witnessCandidates: report.witnessCandidates || [],
+      neutralTelemetry: report.neutralTelemetry || [],
+      highRiskWindows: report.highRiskWindows || [],
+      blindPackManifest: report.blindPackManifest || null,
+      v53BlindPackManifest: report.v53BlindPackManifest || null,
     }, null, 2));
-    // Enforce full lexicographic gate whenever --v2-audit or --require-v2 is specified!
-    const ok = (flags['v2-audit'] || flags['require-v2']) ? report.gate.passed : report.gate.tier1.passed;
+    const ok = (flags['v2-audit'] || flags['require-v2'])
+      ? report.gate.passed
+      : (useV53Mode ? report.tier0.passed : report.gate.tier1.passed);
     process.exit(ok ? 0 : 1);
   }
 

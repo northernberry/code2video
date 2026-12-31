@@ -89,8 +89,8 @@ test('STFT speech-band operator: passes clean ducked stems and REJECTS local SFX
     nvBadL[i] = s;
     nvBadR[i] = s;
   }
-  // Bad SFX: loud 120ms burst at 1.40s-1.52s at 1200 Hz (amplitude 0.30 -> SNR ~ -6.6 dB!)
-  for (let i = Math.floor(1.4 * sr); i < Math.floor(1.52 * sr); i++) {
+  // Bad SFX: sustained 320ms syllable-scale burst at 1.40s-1.72s at 1200 Hz (amplitude 0.30 -> SNR ~ -6.6 dB!)
+  for (let i = Math.floor(1.4 * sr); i < Math.floor(1.72 * sr); i++) {
     const s = 0.30 * Math.sin((2 * Math.PI * 1200 * i) / sr);
     nvBadL[i] = s;
     nvBadR[i] = s;

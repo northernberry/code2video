@@ -90,13 +90,15 @@ export function computeFrameSeries(decoded) {
     const meanG = sumG / numPixels;
     const meanB = sumB / numPixels;
     let uniformCount = 0;
+    let maxRgbDev = 0;
     for (let p = 0; p < numPixels; p++) {
       const o = base + p * 3;
-      if (
-        Math.abs(data[o] - meanR) < 12 &&
-        Math.abs(data[o + 1] - meanG) < 12 &&
-        Math.abs(data[o + 2] - meanB) < 12
-      ) {
+      const dr = Math.abs(data[o] - meanR);
+      const dg = Math.abs(data[o + 1] - meanG);
+      const db = Math.abs(data[o + 2] - meanB);
+      const dev = Math.max(dr, dg, db);
+      if (dev > maxRgbDev) maxRgbDev = dev;
+      if (dr < 12 && dg < 12 && db < 12) {
         uniformCount++;
       }
     }
@@ -128,14 +130,18 @@ export function computeFrameSeries(decoded) {
       }
     }
 
+    const meanGradVal = gradSum / (2 * numPixels);
+    const uniformFracVal = uniformCount / numPixels;
     series[f] = {
       frame: f,
       timeSec: Number((f / fps).toFixed(3)),
       meanLuma: sumY / numPixels,
       brightFrac: brightCount / numPixels,
       darkFrac: darkCount / numPixels,
-      uniformFrac: uniformCount / numPixels,
-      meanGrad: gradSum / (2 * numPixels),
+      uniformFrac: uniformFracVal,
+      maxRgbDev: Number(maxRgbDev.toFixed(1)),
+      isDegenerateBlank: uniformFracVal >= 0.995 && maxRgbDev < 20 && meanGradVal < 0.2,
+      meanGrad: meanGradVal,
       deltaL1: f > 0 ? diffSum / numPixels : 0,
       changedBlockFrac: f > 0 ? changedBlocks / numBlocks : 0,
     };
@@ -442,10 +448,67 @@ export function analyzeTemporalSignal(mp4PathOrDecoded, options = {}) {
 
   const maxDeltaL1 = series.reduce((m, s) => (s.deltaL1 > m ? s.deltaL1 : m), 0);
 
+  // 5. Whole-video Tier-0 degeneracy checks (zero-FP) + factual local static intervals (>= 1.5s, non-blocking)
+  let degenerateBlankFrames = 0;
+  let nearStaticPairs = 0;
+  for (let f = 0; f < frameCount; f++) {
+    if (series[f].isDegenerateBlank) degenerateBlankFrames++;
+    if (f >= 1 && series[f].deltaL1 < 0.0004) nearStaticPairs++;
+  }
+  const blankFrameRatio = frameCount > 0 ? degenerateBlankFrames / frameCount : 1;
+  const staticPairRatio = frameCount >= 2 ? nearStaticPairs / (frameCount - 1) : 1;
+  const wholeVideoDegeneracy = {
+    blankFrameRatio: Number(blankFrameRatio.toFixed(4)),
+    wholeVideoBlank: frameCount === 0 || blankFrameRatio > 0.95,
+    staticPairRatio: Number(staticPairRatio.toFixed(4)),
+    maxDeltaL1: Number(maxDeltaL1.toFixed(5)),
+    wholeVideoStatic: frameCount >= 2 && staticPairRatio >= 0.99 && maxDeltaL1 < 0.001,
+  };
+
+  const minStaticSec = options.minStaticIntervalSec ?? 1.5;
+  const staticIntervals = [];
+  let stStart = -1;
+  for (let f = 1; f < frameCount; f++) {
+    const isQuiet = series[f].deltaL1 < 0.0005;
+    if (isQuiet && stStart < 0) stStart = f - 1;
+    if ((!isQuiet || f === frameCount - 1) && stStart >= 0) {
+      const stEnd = isQuiet ? f : f - 1;
+      const durSec = (stEnd - stStart) / fps;
+      if (durSec >= minStaticSec) {
+        staticIntervals.push({
+          startSec: Number((stStart / fps).toFixed(2)),
+          endSec: Number((stEnd / fps).toFixed(2)),
+          durationSec: Number(durSec.toFixed(2)),
+        });
+      }
+      stStart = -1;
+    }
+  }
+
+  // Strictly anomaly-seeded windows ONLY (empty when video is healthy so v5.3 witness router stays silent!)
+  const anomalyWindows = [];
+  for (const d of defects) {
+    if (d.severity !== 'major' && d.code !== 'SUDDEN_MIDSCENE_POPIN') continue;
+    const endSec = Number(Math.min(totalSec, Math.max(winDur, d.timeSec + halfWin)).toFixed(2));
+    const startSec = Number(Math.max(0, endSec - winDur).toFixed(2));
+    if (anomalyWindows.some((w) => Math.abs(w.peakSec - d.timeSec) < winDur * 0.72)) continue;
+    anomalyWindows.push({
+      windowId: `anom_${anomalyWindows.length + 1}`,
+      startSec,
+      endSec,
+      peakSec: d.timeSec,
+      reason: d.code,
+      score: d.severity === 'major' ? 12.0 : 6.0,
+    });
+  }
+
   return {
     fps,
     frameCount,
     durationSec: Number(totalSec.toFixed(3)),
+    wholeVideoDegeneracy,
+    staticIntervals,
+    anomalyWindows,
     summary: {
       medianDeltaL1: Number(deltaMedian.toFixed(5)),
       maxDeltaL1: Number(maxDeltaL1.toFixed(4)),

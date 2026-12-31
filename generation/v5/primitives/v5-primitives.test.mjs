@@ -21,9 +21,9 @@ test('audio-stems primitive: sidechain ducking eliminates speech masking caught 
     const s = 0.14 * Math.sin((2 * Math.PI * 900 * i) / sr);
     vL[i] = s; vR[i] = s;
   }
-  // Loud 1200 Hz SFX pop right on top of speech at 1.2s..1.4s
-  const sL = new Float32Array(Math.floor(0.2 * sr));
-  const sR = new Float32Array(Math.floor(0.2 * sr));
+  // Loud 1200 Hz sustained SFX (350ms) right on top of speech at 1.2s..1.55s
+  const sL = new Float32Array(Math.floor(0.35 * sr));
+  const sR = new Float32Array(Math.floor(0.35 * sr));
   for (let i = 0; i < sL.length; i++) {
     const s = 0.35 * Math.sin((2 * Math.PI * 1200 * i) / sr);
     sL[i] = s; sR[i] = s;
